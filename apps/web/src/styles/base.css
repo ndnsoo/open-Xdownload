@@ -1,0 +1,254 @@
+/* =========================================================
+   基础层：排版、交互反馈与各页面共用骨架
+   ========================================================= */
+
+body {
+  color: var(--fg-body);
+  font-size: 14px;
+  /* 与 Semi 的正文行高一致；子元素按需显式声明 12/16、16/24 等整数行高。 */
+  line-height: 20px;
+  letter-spacing: 0;
+  margin: 0;
+}
+
+@layer base {
+  :where(.app-shell, .auth-page) :where(a:not(.semi-button)) {
+    color: var(--semi-color-link);
+  }
+}
+
+/* 自定义按钮与可点击卡片的统一键盘焦点环 */
+:where(
+  .task-title-link,
+  .task-stat-button,
+  .schedule-summary-btn,
+  .tweet-author,
+  .tweet-detail-file,
+  .tweet-media-item button,
+  .gallery-preview-nav,
+  .settings-jump-link
+):focus-visible {
+  outline: 2px solid var(--semi-color-focus-border, var(--semi-color-primary));
+  outline-offset: 2px;
+  border-radius: var(--semi-border-radius-small);
+}
+
+/* 轻量快捷键提示胶囊 */
+.kbd-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--semi-border-radius-small);
+  background: var(--canvas);
+  color: var(--fg-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  user-select: none;
+}
+
+/* 顶部全局加载条（GlobalLoadingBar） */
+.global-loading-bar {
+  z-index: var(--z-loading);
+  height: 3px;
+}
+
+@keyframes global-loading-bar-slide {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(360%);
+  }
+}
+
+.animate-loading-bar {
+  animation: global-loading-bar-slide 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-loading-bar {
+    animation: none;
+  }
+}
+
+/* =========================================================
+   页面骨架
+   ========================================================= */
+
+.workspace-page {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.page-heading {
+  display: flex;
+  min-width: 0;
+  min-height: 40px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.page-title {
+  margin: 0;
+  color: var(--fg);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
+  overflow-wrap: anywhere;
+}
+
+.page-actions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.page-toolbar {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding-block: 12px;
+  border-block: 1px solid var(--line);
+}
+
+.toolbar-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.page-actions .semi-button,
+.page-toolbar .semi-button {
+  flex: 0 0 auto;
+}
+
+.toolbar-status {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.toolbar-status .semi-radioGroup {
+  white-space: nowrap;
+}
+
+.toolbar-filters {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.toolbar-search {
+  flex: 1 1 280px;
+  min-width: min(100%, 180px);
+  width: auto;
+}
+
+.toolbar-select,
+.toolbar-user-select {
+  flex: 0 1 168px;
+  min-width: 0;
+  width: 168px;
+}
+
+.toolbar-options {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.toolbar-summary {
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.toolbar-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.toolbar-field .semi-select,
+.toolbar-field .semi-input-wrapper {
+  width: 100%;
+}
+
+.toolbar-field > label {
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.active-filter-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.active-filter-tags .filter-chip.semi-button {
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  padding-block: 2px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.active-filter-tags .filter-chip .semi-button-content {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.active-filter-tags .filter-chip.semi-button .semi-button-content-left {
+  display: block;
+  min-width: 0;
+  text-align: left;
+}
+
+.active-filter-tags .filter-chip svg {
+  flex-shrink: 0;
+}
+
+/* ---------------- 行内提示（Semi Banner 的 in-container 形态） ----------------
+   Semi 默认把 Banner 标题渲染成 h5（18/24），在卡片和抽屉里比正文大一级；
+   这里压到与正文一致，并让底色块与卡片使用同一个圆角。 */
+.semi-banner.semi-banner-in-container {
+  border-radius: var(--semi-border-radius-medium);
+}
+
+.semi-banner .semi-banner-title.semi-typography {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.semi-banner .semi-banner-description.semi-typography {
+  font-size: 14px;
+  line-height: 20px;
+}

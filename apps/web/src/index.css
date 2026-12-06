@@ -1,0 +1,12 @@
+@import "tailwindcss";
+
+/* Semi 提供组件外观，业务样式只补充布局和响应式约束。 */
+@import "./styles/tokens.css";
+@import "./styles/base.css";
+@import "./styles/semi.css";
+@import "./styles/layout.css";
+@import "./styles/tasks.css";
+@import "./styles/gallery.css";
+@import "./styles/tweets.css";
+@import "./styles/settings.css";
+@import "./styles/responsive.css";

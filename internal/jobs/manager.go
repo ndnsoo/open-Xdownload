@@ -1,0 +1,4160 @@
+package jobs
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/chenbin3625/open-Xdownload/internal/config"
+	"github.com/chenbin3625/open-Xdownload/internal/downloader"
+	"github.com/chenbin3625/open-Xdownload/internal/filestore"
+	"github.com/chenbin3625/open-Xdownload/internal/httpx"
+	"github.com/chenbin3625/open-Xdownload/internal/notify"
+	"github.com/chenbin3625/open-Xdownload/internal/parser"
+	"github.com/chenbin3625/open-Xdownload/internal/storage"
+	"github.com/chenbin3625/open-Xdownload/internal/xapi"
+	"github.com/chenbin3625/open-Xdownload/internal/xclient"
+)
+
+type Manager struct {
+	store          *storage.Store
+	parser         *parser.Service
+	eventBus       *EventBus
+	downloader     *downloader.Downloader
+	wake           chan struct{}
+	once           sync.Once
+	mu             sync.Mutex
+	active         map[int64]context.CancelFunc
+	activeDone     map[int64]chan struct{}
+	stopCancel     context.CancelFunc
+	stopped        bool
+	wg             sync.WaitGroup
+	retryMu        sync.Mutex
+	userMu         sync.Mutex
+	userLocks      map[string]*keyLock
+	mediaMu        sync.Mutex
+	mediaLocks     map[string]*keyLock
+	metricsMu      sync.Mutex
+	metrics        map[int64]jobMetrics
+	xSourceMu      sync.Mutex
+	xSourceKey     string
+	cachedSource   xapi.Source
+	xSourceFactory XSourceFactory
+	// autoRetryPausedUntil：用户取消自动重试任务后的暂停窗口，避免 rollOnce 每 2s
+	// 把它重建出来（尊重"取消"语义，直到下个调度周期/窗口结束）。
+	autoRetryPausedUntil time.Time
+	// lastAutoRetryCheck 限流自动重试任务的写事务频率（默认每 2s tick 一次
+	// INSERT/UPDATE 会持续抢 SQLite 写锁，即使没有到期条目）。
+	lastAutoRetryCheck time.Time
+	// autoRetryFailedUntil 是自动重试任务本轮失败后的退避截止时间：任务行会被
+	// ReserveAutomaticRetryJob 复用重置，没有这个窗口就会每 30s 重试一次失败任务。
+	autoRetryFailedUntil time.Time
+	// checkpointTasksMu 保护 checkpointTasksCache：任务快照只在任务表重建时变化，
+	// 缓存命中时每次进度写入不必重新序列化整张表。
+	checkpointTasksMu    sync.Mutex
+	checkpointTasksCache checkpointTasksSnapshot
+	notifier             *notify.Dispatcher
+}
+
+// checkpointTasksSnapshot 记录已写入检查点的任务快照身份（切片首元素指针 + 长度）。
+// 任务表在一个切片生命周期内不会原地修改，指针相同即可认为内容未变。
+type checkpointTasksSnapshot struct {
+	jobID  int64
+	first  *archiveUserTask
+	count  int
+	loaded bool
+}
+
+const (
+	// failedRecordRetention 失败推文/失败媒体记录的保留期；超过后由后台维护清理。
+	failedRecordRetention = 180 * 24 * time.Hour
+	// maintenanceInterval 后台维护执行间隔。
+	maintenanceInterval = 12 * time.Hour
+	// progressWriteInterval 归档进度写入的最小时隔，避免每个媒体一次 DB 写 + SSE
+	// 发布造成写放大（P1）。终态与每用户完成仍即时写入。
+	progressWriteInterval = 400 * time.Millisecond
+	// staleTempFileAge 超过该年龄的下载临时文件视为崩溃残留，由后台维护清理。
+	staleTempFileAge = time.Hour
+	// failedScheduleRetryDelay 是到期计划领取失败后推迟重试的时长。
+	failedScheduleRetryDelay = 10 * time.Minute
+	// managerStopTimeout 关停时等待调度循环与活跃任务退出的最长时间。
+	managerStopTimeout = 5 * time.Second
+	// automaticRetryJobInput 是自动失败重试任务的固定 input 标记，单一来源在 storage。
+	automaticRetryJobInput = storage.AutomaticFailedRetryInput
+	// autoRetryJobRetention 是自动重试任务历史行的保留期（复用单行后仍需清理历史脏数据）。
+	autoRetryJobRetention = 7 * 24 * time.Hour
+	// autoRetryBackoffWindow 是自动重试任务失败后的退避窗口。
+	autoRetryBackoffWindow = 10 * time.Minute
+	// autoRetryCheckInterval 是自动重试任务的检查间隔：它每次检查都要开一个写事务
+	// （INSERT…SELECT），2s tick 全量执行会与任务进度写争抢 SQLite 单写者。
+	autoRetryCheckInterval = 30 * time.Second
+	// autoRetryCancelPause 是"用户取消自动重试任务"后的暂停时长（一个调度周期量级）。
+	autoRetryCancelPause = 10 * time.Minute
+	// retryBatchLimit 是单个失败重试任务处理的条目上限。批量小会让每个批次都新建一个
+	// 任务行（自动重试任务行随失败条目膨胀），恢复为 200 同时修正手动"全部重试"
+	// 每次只处理 20 条的行为。
+	retryBatchLimit = 200
+)
+
+var (
+	// archiveSliceBudget 是列表/关注归档单次占用执行槽的时间预算：到达后在用户边界
+	// 保存检查点并让出，让排队中的手动任务获得执行机会。这只是“切片”，不是降低
+	// 总处理量——任务会以 pending 状态继续，直到全部用户完成。变量而非常量，便于
+	// 用 0 预算测试分段恢复。
+	archiveSliceBudget = 3 * time.Minute
+	// retrySliceBudget 是失败推文重试单次占用执行槽的时间预算。每一项处理完都会
+	// 更新/删除 failed_tweets 行，因此让出后可按原语义继续剩余条目。
+	retrySliceBudget = 2 * time.Minute
+	// maxRateLimitDefer 是单个任务因限流累计被推迟的时长上限。超过后不再无限期
+	// 等待，任务明确失败并在错误里写明原因。
+	maxRateLimitDefer = 6 * time.Hour
+)
+
+// errYieldExecution 表示长任务在安全边界主动归还执行槽（不是失败）。调用方应把
+// 任务重新置为 pending，而不是写失败态。
+var errYieldExecution = errors.New("task yielded execution slot")
+
+func NewManager(store *storage.Store, parserService *parser.Service, eventBus *EventBus) *Manager {
+	m := &Manager{
+		store:      store,
+		parser:     parserService,
+		eventBus:   eventBus,
+		downloader: downloader.New(),
+		wake:       make(chan struct{}, 1),
+		active:     make(map[int64]context.CancelFunc),
+		activeDone: make(map[int64]chan struct{}),
+		userLocks:  make(map[string]*keyLock),
+		mediaLocks: make(map[string]*keyLock),
+		metrics:    make(map[int64]jobMetrics),
+	}
+	// NewManager 自身只装 legacy 工厂（不依赖 xscrape 包）；生产启动代码在默认
+	// xscrape 模式下用 SetXSourceFactory 换成 xscrape 引擎。
+	m.xSourceFactory = m.newLegacyXSource
+	return m
+}
+
+// newLegacyXSource 是默认的 X 数据源工厂：从 x_accounts 读取账号，只保留 active 的，
+// 主账号排第一位，构建 legacy 账号池。没有 active 账号时 legacy 退回 guest 推文抓取。
+
+func ApplyTimelineConfig(cfg config.AppConfig) {
+	mode := strings.TrimSpace(cfg.XTimelineMode)
+	operation, queryID := strings.TrimSpace(cfg.XTimelineOperation), strings.TrimSpace(cfg.XTimelineQueryID)
+	if mode == "legacy" { operation, queryID = "UserTweets", "jiF1DduqwzFSPmvRffg82g" }
+	if mode == "new" { operation, queryID = "UserTweets", "q6xj5bs0hapm9309hexA_g" }
+	if mode == "originals" { operation, queryID = "UserOriginalsTimeline", "0L_XictlTdXhxJyxhMDxQA" }
+	if mode == "auto" { operation, queryID = "UserTweets", "q6xj5bs0hapm9309hexA_g" }
+	_ = os.Setenv("OPEN_XDOWNLOAD_USER_TWEETS_OPERATION", operation)
+	_ = os.Setenv("OPEN_XDOWNLOAD_USER_TWEETS_QUERY_ID", queryID)
+	_ = os.Setenv("OPEN_XDOWNLOAD_USER_TWEETS_RESPONSE_PATH", strings.TrimSpace(cfg.XTimelineResponsePath))
+}
+
+func (m *Manager) newLegacyXSource(ctx context.Context, cfg config.AppConfig) (xapi.Source, error) {
+	ApplyTimelineConfig(cfg)
+	var stored []storage.XAccount
+	if m.store != nil {
+		var err error
+		if stored, err = m.store.ListXAccounts(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return xclient.NewSourceFromAccounts(cfg, legacyXAccounts(stored), xclient.Options{})
+}
+
+// legacyXAccounts 把账号表的行转换成 legacy 账号池的输入：只保留 active 账号，active 的
+// 主账号排第一位，其余保持原顺序。额外 Cookie 格式损坏时忽略它们，账号照常使用。
+func legacyXAccounts(stored []storage.XAccount) []xclient.Account {
+	accounts := make([]xclient.Account, 0, len(stored))
+	for _, account := range stored {
+		if !account.Active {
+			continue
+		}
+		extra, err := account.ExtraCookieMap()
+		if err != nil {
+			// 不记录 err：JSON 语法错误会带出原文里的字符。
+			log.Printf("[jobs] 账号 %d 的额外 Cookie 格式损坏，已忽略", account.ID)
+			extra = nil
+		}
+		converted := xclient.Account{
+			AuthToken:    account.AuthToken,
+			CSRFToken:    account.CSRFToken,
+			ExtraCookies: extra,
+			UserAgent:    account.UserAgent,
+			Proxy:        account.Proxy,
+			Primary:      account.IsPrimary,
+		}
+		if converted.Primary {
+			accounts = append([]xclient.Account{converted}, accounts...)
+			continue
+		}
+		accounts = append(accounts, converted)
+	}
+	return accounts
+}
+
+func (m *Manager) Start(ctx context.Context) {
+	m.once.Do(func() {
+		runCtx, cancel := context.WithCancel(ctx)
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			cancel()
+			return
+		}
+		m.wg.Add(2)
+		m.stopCancel = cancel
+		m.mu.Unlock()
+		go func() {
+			defer m.wg.Done()
+			m.loop(runCtx)
+		}()
+		go func() {
+			defer m.wg.Done()
+			ticker := time.NewTicker(maintenanceInterval)
+			defer ticker.Stop()
+			for {
+				m.maybeMaintain(runCtx)
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	})
+}
+
+// Stop 取消调度循环及所有活跃任务，并在有界时间内等待它们退出。
+// 返回 false 时仍有任务在退出，调用方不可关闭其数据库。
+func (m *Manager) Stop() bool {
+	m.mu.Lock()
+	m.stopped = true
+	stop := m.stopCancel
+	m.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(managerStopTimeout):
+		m.mu.Lock()
+		ids := make([]int64, 0, len(m.active))
+		for id := range m.active {
+			ids = append(ids, id)
+		}
+		m.mu.Unlock()
+		log.Printf("manager.Stop: %d task(s) did not drain within %s: %v", len(ids), managerStopTimeout, ids)
+		return false
+	}
+}
+
+func (m *Manager) Notify() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) publish(event Event) {
+	if m == nil || m.eventBus == nil {
+		return
+	}
+	m.eventBus.Publish(event)
+}
+
+func (m *Manager) attachMeta(ctx context.Context, event *Event) {
+	if m.store == nil || event == nil {
+		return
+	}
+	stats, count, err := m.store.DashboardMeta(ctx)
+	if err != nil {
+		return
+	}
+	event.Meta = storage.DashboardMetaView{Stats: stats, FailedTweetCount: count}
+}
+
+func isTerminalJobStatus(status storage.JobStatus) bool {
+	// 终态集合的单一来源在 storage（新增状态时只需改 storage.JobStatus 常量与集合）。
+	return storage.IsTerminalJobStatus(status)
+}
+
+func (m *Manager) publishJob(ctx context.Context, typ string, job storage.Job) {
+	event := Event{Type: typ, JobID: job.ID, Payload: job}
+	if typ == "job.created" || isTerminalJobStatus(job.Status) {
+		m.attachMeta(ctx, &event)
+	}
+	m.publish(event)
+}
+
+func (m *Manager) publishJobsCreated(ctx context.Context, created []storage.Job) {
+	if len(created) == 0 {
+		return
+	}
+	if len(created) == 1 {
+		m.publishJob(ctx, "job.created", created[0])
+		return
+	}
+	event := Event{Type: "jobs.created", Payload: created}
+	m.attachMeta(ctx, &event)
+	m.publish(event)
+}
+
+func (m *Manager) CancelJob(ctx context.Context, id int64) (storage.Job, error) {
+	job, err := m.store.CancelJob(ctx, id)
+	if err != nil {
+		return storage.Job{}, err
+	}
+	if job.Status != storage.JobCanceled {
+		return job, nil
+	}
+	m.mu.Lock()
+	cancel := m.active[id]
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	} else {
+		_ = m.store.DeleteJobCheckpoint(ctx, id)
+		m.clearCheckpointTasksCache(id)
+	}
+	if job.Kind == storage.JobKindFailedRetry && job.Input == automaticRetryJobInput {
+		// 取消后调度器立刻重建会让"取消"形同虚设，并不断新增任务行。
+		m.pauseAutomaticRetry()
+	}
+	m.publishJob(ctx, "job.updated", job)
+	m.logJobMetrics(job)
+	return job, nil
+}
+
+func (m *Manager) DeleteJob(ctx context.Context, id int64) error {
+	job, err := m.store.GetJob(ctx, id)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	} else if !isTerminalJobStatus(job.Status) {
+		return storage.ErrJobActive
+	}
+	m.mu.Lock()
+	done := m.activeDone[id]
+	m.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(managerStopTimeout):
+			return storage.ErrJobActive
+		}
+	}
+	if err := m.store.DeleteJob(ctx, id); err != nil {
+		return err
+	}
+	m.clearCheckpointTasksCache(id)
+	return nil
+}
+
+func (m *Manager) RetryFailedTweetsNow(ctx context.Context) (storage.Job, error) {
+	job, err := m.store.CreateJob(ctx, storage.JobKindFailedRetry, "failed-tweets", "失败推文重试")
+	if err != nil {
+		return storage.Job{}, err
+	}
+	m.Notify()
+	m.publishJob(ctx, "job.created", job)
+	return job, nil
+}
+
+func (m *Manager) RunArchiveScheduleNow(ctx context.Context, id int64) ([]storage.Job, error) {
+	schedule, err := m.store.GetArchiveSchedule(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(schedule.LastJobIDs) > 0 {
+		active, err := m.store.HasActiveJobs(ctx, schedule.LastJobIDs)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			return nil, &storage.UserFacingError{Status: http.StatusConflict, Message: "该计划上次创建的任务仍在运行"}
+		}
+	}
+	jobs, err := m.store.CreateJobsForArchiveSchedule(ctx, schedule, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, storage.ErrArchiveScheduleAlreadyClaimed) {
+			return nil, &storage.UserFacingError{Status: http.StatusConflict, Message: "定时归档计划已被其他运行领取", Cause: err}
+		}
+		return nil, err
+	}
+	m.publishJobsCreated(ctx, jobs)
+	m.publish(Event{Type: "archive_schedule.ran", Payload: map[string]any{"id": schedule.ID, "jobCount": len(jobs)}})
+	m.Notify()
+	return jobs, nil
+}
+
+func (m *Manager) loop(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.runOnce(ctx)
+		case <-m.wake:
+			m.runOnce(ctx)
+		}
+	}
+}
+
+func (m *Manager) runOnce(ctx context.Context) {
+	defer func() {
+		if value := recover(); value != nil {
+			log.Printf("scheduler panic: %v\n%s", value, debug.Stack())
+		}
+	}()
+	m.enqueueDueArchiveSchedules(ctx)
+
+	cfg, err := m.store.GetConfig(ctx)
+	if err != nil {
+		log.Printf("scheduler config: %v", err)
+		return
+	}
+	if cfg.AutoRetryFailed && m.shouldCheckAutomaticRetry() {
+		// Reserve 复用同一条自动重试任务行（终态行重置为 pending），避免每批重试都
+		// 新建 jobs 行导致任务中心/dashboard 被历史行刷屏。
+		if due, err := m.store.ListFailedTweetsForRetry(ctx, 1, false); err != nil {
+			log.Printf("check failed retries: %v", err)
+		} else if len(due) > 0 {
+			if job, err := m.store.ReserveAutomaticRetryJob(ctx); err != nil {
+				log.Printf("schedule failed retry: %v", err)
+			} else if job != nil {
+				m.publishJob(ctx, "job.created", *job)
+			}
+		}
+	}
+	available := m.availableSlots(cfg.MaxConcurrency)
+	if available <= 0 {
+		return
+	}
+	jobs, err := m.store.ClaimPendingJobs(ctx, available)
+	if err != nil || len(jobs) == 0 {
+		return
+	}
+	for _, job := range jobs {
+		m.startJob(ctx, job)
+	}
+}
+
+func (m *Manager) enqueueDueArchiveSchedules(ctx context.Context) {
+	now := time.Now().UTC()
+	schedules, err := m.store.ListDueArchiveSchedules(ctx, now, 10)
+	if err != nil {
+		log.Printf("list due archive schedules: %v", err)
+		return
+	}
+	createdAny := false
+	for _, schedule := range schedules {
+		if len(schedule.LastJobIDs) > 0 {
+			active, err := m.store.HasActiveJobs(ctx, schedule.LastJobIDs)
+			if err != nil {
+				continue
+			}
+			if active {
+				next := now.Add(1 * time.Minute)
+				if _, err := m.store.RescheduleArchiveSchedule(ctx, schedule.ID, next); err == nil {
+					m.publish(Event{Type: "archive_schedule.updated", Payload: map[string]any{"id": schedule.ID, "nextRunAt": next}})
+				}
+				continue
+			}
+		}
+		jobs, err := m.store.CreateScheduledArchiveJobs(ctx, schedule, now)
+		if err != nil {
+			if errors.Is(err, storage.ErrArchiveScheduleAlreadyClaimed) || ctx.Err() != nil {
+				continue
+			}
+			// 领取失败（计划数据已不合法、DB 错误等）时必须推后：否则每个 tick 都会重试，
+			// 且它的 next_run_at 最早，会一直占住 ListDueArchiveSchedules 的名额。
+			log.Printf("archive schedule %d: create jobs: %v", schedule.ID, err)
+			next := now.Add(failedScheduleRetryDelay)
+			if _, err := m.store.RescheduleArchiveSchedule(ctx, schedule.ID, next); err == nil {
+				m.publish(Event{Type: "archive_schedule.updated", Payload: map[string]any{"id": schedule.ID, "nextRunAt": next}})
+			}
+			continue
+		}
+		if len(jobs) == 0 {
+			continue
+		}
+		createdAny = true
+		m.publishJobsCreated(ctx, jobs)
+		m.publish(Event{Type: "archive_schedule.ran", Payload: map[string]any{"id": schedule.ID, "jobCount": len(jobs)}})
+		m.emitNotification(notify.Event{
+			Type:     "schedule.ran",
+			Title:    fmt.Sprintf("定时计划已触发：%s", schedule.Name),
+			Message:  fmt.Sprintf("已入队 %d 个归档任务", len(jobs)),
+			Severity: "info",
+			Data:     map[string]any{"scheduleId": schedule.ID, "jobCount": len(jobs)},
+		})
+	}
+	if createdAny {
+		m.Notify()
+	}
+}
+
+// shouldCheckAutomaticRetry 决定本轮调度是否尝试创建自动重试任务：既做频率限流
+// （避免每 2s 一次空写事务），也尊重用户取消（暂停窗口内不再重建）。
+func (m *Manager) shouldCheckAutomaticRetry() bool {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if now.Before(m.autoRetryPausedUntil) || now.Before(m.autoRetryFailedUntil) {
+		return false
+	}
+	if now.Sub(m.lastAutoRetryCheck) < autoRetryCheckInterval {
+		return false
+	}
+	m.lastAutoRetryCheck = now
+	return true
+}
+
+// pauseAutomaticRetry 在用户取消自动重试任务后开启暂停窗口；调用方已确认任务类型。
+func (m *Manager) pauseAutomaticRetry() {
+	m.mu.Lock()
+	m.autoRetryPausedUntil = time.Now().Add(autoRetryCancelPause)
+	m.mu.Unlock()
+}
+
+// availableSlots 返回当前可领取的任务数。串行（并发=1）是**产品决策**：同一份媒体被
+// 并发归档会各自落盘产生 "(1)" 副本，且 SQLite 也只有一个写者。配置项
+// MaxConcurrency 仅为 API/DB 兼容而保留，不参与调度计算——修改它不会提升并发。
+func (m *Manager) availableSlots(_ int) int {
+	const limit = 1
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return limit - len(m.active)
+}
+
+// maybeMaintain 周期性执行后台维护（M7）：清理超过保留期的失败推文/失败媒体记录，
+// 防止 failed_tweets / failed_media 无界增长。downloads 历史保留。
+func (m *Manager) maybeMaintain(ctx context.Context) {
+	now := time.Now()
+	if pruned, err := m.store.PruneFailedRecords(ctx, now.Add(-failedRecordRetention)); err != nil {
+		log.Printf("prune stale failed records: %v", err)
+	} else if pruned > 0 {
+		log.Printf("pruned %d stale failed records", pruned)
+	}
+	// 自动重试任务行已被复用为单行，但历史版本/异常路径可能留下旧行，定期清掉。
+	if pruned, err := m.store.PruneAutomaticRetryJobs(ctx, now.Add(-autoRetryJobRetention)); err != nil {
+		log.Printf("prune automatic retry jobs: %v", err)
+	} else if pruned > 0 {
+		log.Printf("pruned %d stale automatic retry job rows", pruned)
+	}
+	// 定期清理超过 180 天的账号每日统计记录，防止 x_account_stats 表无限累积。
+	if pruned, err := m.store.PruneXAccountStats(ctx, now.UTC().AddDate(0, 0, -180).Format("2006-01-02")); err != nil {
+		log.Printf("prune x account stats: %v", err)
+	} else if pruned > 0 {
+		log.Printf("pruned %d stale x account stat rows", pruned)
+	}
+	// 进程在下载/海报写入中途被杀时 .part 临时文件会永久残留（大视频可达数百 MB）。
+	roots := make(map[string]struct{})
+	if cfg, err := m.store.GetConfig(ctx); err == nil && strings.TrimSpace(cfg.DownloadDir) != "" {
+		roots[filepath.Clean(cfg.DownloadDir)] = struct{}{}
+	}
+	if doc, err := m.store.GetStorageDocument(ctx); err == nil {
+		for _, target := range doc.Targets {
+			if target.Type != "s3" && strings.TrimSpace(target.Root) != "" {
+				roots[filepath.Clean(target.Root)] = struct{}{}
+			}
+		}
+	}
+	for root := range roots {
+		if removed, err := downloader.RemoveStaleTempFiles(ctx, root, staleTempFileAge); err != nil && ctx.Err() == nil {
+			log.Printf("remove stale temp files in %s: %v", root, err)
+		} else if removed > 0 {
+			log.Printf("removed %d stale temp files in %s", removed, root)
+		}
+	}
+}
+
+func (m *Manager) startJob(parent context.Context, job storage.Job) {
+	// 账号池全部限流时立即把任务交还调度器（见 xapi.RateLimitedError），
+	// 避免唯一执行槽在限流窗口里空等约 15 分钟。
+	parent = xapi.WithYieldToScheduler(parent)
+	jobCtx, cancel := context.WithCancel(parent)
+	m.mu.Lock()
+	if _, exists := m.active[job.ID]; exists {
+		m.mu.Unlock()
+		cancel()
+		return
+	}
+	done := make(chan struct{})
+	m.active[job.ID] = cancel
+	m.activeDone[job.ID] = done
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		defer cancel()
+		defer m.finishJob(job.ID)
+		// 处理不可信外部数据（推文/远端响应）时第三方库可能 panic；recover 防止
+		// 单个坏 payload 崩溃整个进程并把任务留在 resolving/downloading。
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("panic in job %d: %v\n%s", job.ID, r, debug.Stack())
+				m.fail(context.Background(), job, "", fmt.Errorf("internal panic: %v", r))
+			}
+		}()
+		m.process(jobCtx, context.Background(), job)
+	}()
+}
+
+func (m *Manager) finishJob(id int64) {
+	m.mu.Lock()
+	delete(m.active, id)
+	done := m.activeDone[id]
+	delete(m.activeDone, id)
+	if done != nil {
+		close(done)
+	}
+	m.mu.Unlock()
+	m.Notify()
+}
+
+func (m *Manager) process(ctx context.Context, saveCtx context.Context, job storage.Job) {
+	if m.jobCanceled(ctx, saveCtx, job.ID) {
+		m.handleInterrupt(ctx, saveCtx, job)
+		return
+	}
+	m.save(saveCtx, job)
+	if _, err := m.store.FreezeJobStorage(saveCtx, job.ID); err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+
+	switch job.Kind {
+	case storage.JobKindTweetLink:
+		m.processTweetLink(ctx, saveCtx, job)
+	case storage.JobKindMediaURL:
+		m.processMediaURL(ctx, saveCtx, job, job.Input, "")
+	case storage.JobKindUser:
+		m.processUser(ctx, saveCtx, job)
+	case storage.JobKindList:
+		m.processList(ctx, saveCtx, job)
+	case storage.JobKindFollowing:
+		m.processFollowing(ctx, saveCtx, job)
+	case storage.JobKindBookmarks:
+		m.processBookmarks(ctx, saveCtx, job)
+	case storage.JobKindLikes:
+		m.processLikes(ctx, saveCtx, job)
+	case storage.JobKindThread:
+		m.processThread(ctx, saveCtx, job)
+	case storage.JobKindSearch:
+		m.processSearch(ctx, saveCtx, job)
+	case storage.JobKindFailedRetry:
+		m.processFailedRetry(ctx, saveCtx, job)
+	case storage.JobKindAssetMigration:
+		m.processAssetMigration(ctx, saveCtx, job)
+	default:
+		job.Status = storage.JobFailed
+		job.Progress = 1
+		job.Message = "当前任务类型还在迁移中"
+		job.Error = fmt.Sprintf("unsupported job kind: %s", job.Kind)
+		m.save(saveCtx, job)
+	}
+}
+
+func (m *Manager) processTweetLink(ctx context.Context, saveCtx context.Context, job storage.Job) {
+	cfg, err := m.store.GetConfig(saveCtx)
+	if err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	job.ArchiveMode = job.ArchiveMode.Normalized()
+	parseOpts := parserOptionsFromConfig(cfg)
+	var tweet parser.TweetData
+	_, tweetID, _ := parser.ExtractTweetURL(job.Input)
+	archived, archiveErr := m.store.GetTweet(saveCtx, tweetID)
+	if job.ArchiveMode == storage.ArchiveMedia {
+		// Signed video URLs expire. Refresh the payload for every media retry;
+		// fall back to authenticated GraphQL when public syndication fails or returns
+		// no downloadable media (e.g. protected/NSFW tweets), and retain the archived
+		// copy only when both refresh paths are unavailable.
+		tweet, err = m.parser.ParseTweetLinkWithClient(ctx, job.Input, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts)
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		if (err != nil || downloadableMediaCount(tweet) == 0) && tweetID != "" {
+			if fallback, fbErr := m.FetchTweetWithAuth(ctx, cfg, tweetID, parseOpts); fbErr == nil {
+				if err != nil || downloadableMediaCount(fallback) > downloadableMediaCount(tweet) {
+					tweet, err = fallback, nil
+				}
+			} else if isCancellation(ctx, fbErr) {
+				m.handleInterrupt(ctx, saveCtx, job)
+				return
+			}
+		}
+		if archiveErr == nil {
+			if err == nil && downloadableMediaCount(tweet) > 0 {
+				archived.Media = mergeRefreshedMedia(archived.Media, tweet.Media)
+			}
+			tweet, err = archived.TweetData, nil
+		}
+	} else {
+		if job.ArchiveMode.IncludesTweets() {
+			options := parseOpts
+			options.RequireRelated = true
+			if source, sourceErr := m.XSource(ctx, cfg); sourceErr != nil {
+				err = sourceErr
+			} else {
+				tweet, err = source.FetchTweet(ctx, tweetID, options)
+			}
+		} else {
+			tweet, err = m.parser.ParseTweetLinkWithClient(ctx, job.Input, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts)
+		}
+	}
+	if err != nil {
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if job.ArchiveMode.IncludesTweets() {
+		status := "pending"
+		if job.ArchiveMode == storage.ArchiveTweets || len(tweet.Media) == 0 {
+			status = "not_requested"
+		}
+		if err := m.store.ArchiveTweet(saveCtx, job.ID, tweet, status); err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+		if job.ArchiveMode == storage.ArchiveTweets || len(tweet.Media) == 0 {
+			job.Status = storage.JobCompleted
+			job.Progress = 1
+			job.Message = "推文正文已归档"
+			job.Error = ""
+			m.save(saveCtx, job)
+			return
+		}
+	} else {
+		mediaStatus := "pending"
+		if len(tweet.Media) == 0 {
+			mediaStatus = "not_requested"
+		}
+		if err := m.store.ArchiveTweetMediaOnly(saveCtx, job.ID, tweet, mediaStatus); err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+	}
+	if err := m.store.RememberMediaContext(saveCtx, tweet); err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if downloadableMediaCount(tweet) == 0 {
+		// 包括"只有缩略图、没有 mp4 变体的视频"：不能报下载完成，否则用户以为已存档。
+		job.Status = storage.JobFailed
+		job.Progress = 1
+		job.Message = "链接已识别，但还没有解析到媒体 URL"
+		job.Error = "这条推文没有可下载媒体"
+		if err := m.store.SetTweetMediaResult(saveCtx, job.ID, tweet.ID, "failed", job.Error); err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+		m.save(saveCtx, job)
+		return
+	}
+	downloaded, unavailable, unresolved := 0, 0, 0
+	lastProgressSave := time.Time{}
+	for index, media := range tweet.Media {
+		if ctx.Err() != nil {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		mediaURL := bestMediaURL(media)
+		if mediaURL == "" {
+			unresolved++
+			continue
+		}
+		job.Status = storage.JobDownloading
+		job.Progress = 0.2 + 0.7*float64(index)/float64(len(tweet.Media))
+		job.Message = fmt.Sprintf("正在下载 %d/%d", index+1, len(tweet.Media))
+		job.Error = ""
+		if lastProgressSave.IsZero() || time.Since(lastProgressSave) >= progressWriteInterval {
+			lastProgressSave = time.Now()
+			m.save(saveCtx, job)
+		}
+		result, err := m.downloadMedia(ctx, saveCtx, job, cfg, mediaURL, tweet.ID, "", tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
+		if err != nil {
+			if isCancellation(ctx, err) {
+				m.handleInterrupt(ctx, saveCtx, job)
+				return
+			}
+			failStatus := "failed"
+			if downloaded > 0 {
+				failStatus = "partial"
+			}
+			_ = m.store.SetTweetMediaResult(saveCtx, job.ID, tweet.ID, failStatus, err.Error())
+			m.fail(saveCtx, job, mediaURL, err)
+			return
+		}
+		if result.unavailable {
+			unavailable++
+		} else {
+			downloaded++
+		}
+		if err := m.store.LinkRelatedTweetMedia(saveCtx, job.ID, tweet, media); err != nil {
+			m.fail(saveCtx, job, mediaURL, err)
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		m.handleInterrupt(ctx, saveCtx, job)
+		return
+	}
+	job.Status = storage.JobCompleted
+	job.Progress = 1
+	job.Message = "下载完成"
+	if unavailable > 0 {
+		job.Message = fmt.Sprintf("下载完成：永久不可用 %d 个，已跳过", unavailable)
+	}
+	job.Error = ""
+	if unresolved > 0 {
+		job.Status = storage.JobCompletedWithErrors
+		job.Error = fmt.Sprintf("%d 个媒体未解析到下载地址", unresolved)
+		job.Message = "下载部分完成：" + job.Error
+	}
+	mediaStatus := "completed"
+	if unresolved > 0 || unavailable > 0 {
+		mediaStatus = "partial"
+		if downloaded == 0 {
+			mediaStatus = "failed"
+		}
+	}
+	if err := m.store.SetTweetMediaResult(saveCtx, job.ID, tweet.ID, mediaStatus, job.Error); err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if mediaStatus == "completed" {
+		if err := m.store.DeleteFailedTweetsByTweetID(saveCtx, tweet.ID); err != nil {
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+	}
+	m.save(saveCtx, job)
+}
+
+// singleURLFilenameHint derives a filename hint from the media URL's last path
+// segment so distinct single-URL downloads get distinct filenames instead of
+// all colliding on "media" (which silently dropped the second distinct media
+// as a "duplicate"). Falls back to "media" when the URL has no usable basename.
+func singleURLFilenameHint(mediaURL string) string {
+	if u, err := url.Parse(mediaURL); err == nil && u.Path != "" {
+		if base := path.Base(u.Path); base != "" && base != "/" && base != "." {
+			return base
+		}
+	}
+	return "media"
+}
+
+func (m *Manager) processMediaURL(ctx context.Context, saveCtx context.Context, job storage.Job, mediaURL string, tweetID string) {
+	job.Status = storage.JobDownloading
+	job.Progress = 0.25
+	job.Message = "正在下载媒体"
+	job.Error = ""
+	m.save(saveCtx, job)
+	result, err := m.download(ctx, saveCtx, job, mediaURL, tweetID, singleURLFilenameHint(mediaURL))
+	if err != nil {
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, mediaURL, err)
+		return
+	}
+	if ctx.Err() != nil {
+		m.handleInterrupt(ctx, saveCtx, job)
+		return
+	}
+	job.Status = storage.JobCompleted
+	job.Progress = 1
+	job.Message = "下载完成"
+	if result.unavailable {
+		job.Message = "媒体永久不可用，已跳过"
+	}
+	job.Error = ""
+	m.save(saveCtx, job)
+}
+
+func (m *Manager) processUser(ctx context.Context, saveCtx context.Context, job storage.Job) {
+	cfg, pool, err := m.xPool(saveCtx)
+	if err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	user, err := pool.GetUserByInput(ctx, job.Input)
+	if err != nil {
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, []xapi.User{user}, nil, 0.12, 0.94)
+	if err != nil {
+		if errors.Is(err, errYieldExecution) {
+			m.yieldJob(saveCtx, job, "分段执行中，稍后继续")
+			return
+		}
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if ctx.Err() != nil {
+		m.handleInterrupt(ctx, saveCtx, job)
+		return
+	}
+	m.completeArchive(saveCtx, job, stats, 0)
+}
+
+// failRetryJob 处理失败重试任务的失败：自动重试任务额外开启退避窗口（任务行会被
+// Reserve 复用到下一次，没有窗口会每 30s 重试一次必然失败的任务）。
+func (m *Manager) failRetryJob(ctx context.Context, job storage.Job, err error) {
+	// 限流有明确的恢复时间，交给 fail() 重新入队即可，不应再叠加 10 分钟的
+	// “自动重试失败”暂停窗口（那会让已经可恢复的任务多等一轮）。
+	if retryAt, ok := xapi.RateLimitRetryAt(err); ok {
+		pacing := xapi.IsPacingRateLimit(err)
+		if (pacing || !m.rateLimitDeferExceeded(job, retryAt)) && m.requeueForRateLimit(ctx, job, retryAt, pacing) {
+			return
+		}
+	}
+	if job.Kind == storage.JobKindFailedRetry && job.Input == automaticRetryJobInput {
+		m.mu.Lock()
+		m.autoRetryFailedUntil = time.Now().Add(autoRetryBackoffWindow)
+		m.mu.Unlock()
+	}
+	m.fail(ctx, job, "", err)
+}
+
+func (m *Manager) processFailedRetry(ctx context.Context, saveCtx context.Context, job storage.Job) {
+	cfg, err := m.store.GetConfig(saveCtx)
+	if err != nil {
+		m.failRetryJob(saveCtx, job, err)
+		return
+	}
+	job.Status = storage.JobDownloading
+	job.Progress = 0.2
+	job.Message = "正在重试失败推文"
+	job.Error = ""
+	m.save(saveCtx, job)
+	retried, err := m.retryFailedTweets(ctx, saveCtx, job, cfg, job.Input != automaticRetryJobInput)
+	if ctx.Err() != nil {
+		m.handleInterrupt(ctx, saveCtx, job)
+		return
+	}
+	if errors.Is(err, errYieldExecution) {
+		m.yieldJob(saveCtx, job, fmt.Sprintf("已重试 %d 条，分段继续处理剩余失败推文", retried))
+		return
+	}
+	if err != nil {
+		m.failRetryJob(saveCtx, job, err)
+		return
+	}
+	remaining, err := m.store.CountFailedTweets(saveCtx)
+	if err != nil {
+		m.failRetryJob(saveCtx, job, err)
+		return
+	}
+	// 自动重试是后台维护行为：remaining 里包含仍在退避期/其它任务的条目，把每一批都
+	// 记成 completed_with_errors 会让 dashboard 的 failed 计数单调增长。因此自动重试
+	// 任务始终 completed；手动触发的重试任务仍保留 completed_with_errors 语义。
+	if remaining > 0 && job.Input != automaticRetryJobInput {
+		job.Status = storage.JobCompletedWithErrors
+	} else {
+		job.Status = storage.JobCompleted
+	}
+	job.Progress = 1
+	job.Message = fmt.Sprintf("失败推文重试完成：成功 %d，剩余 %d", retried, remaining)
+	job.Error = ""
+	m.save(saveCtx, job)
+}
+
+func (m *Manager) processList(ctx context.Context, saveCtx context.Context, job storage.Job) {
+	cfg, pool, err := m.xPool(saveCtx)
+	if err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	list, err := pool.GetListByID(ctx, strings.TrimSpace(job.Input))
+	if err != nil {
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if _, err := m.store.UpsertList(saveCtx, storage.List{ID: list.ID, Name: list.Name, OwnerUserID: list.Creator.ID}); err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	listEntity, err := m.ensureListEntity(saveCtx, cfg, "lists", list.ID, fmt.Sprintf("%s(%s)", list.Name, list.ID))
+	if err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	var members []xapi.User
+	if cp, ok, checkpointErr := m.loadArchiveCheckpoint(saveCtx, job.ID); checkpointErr != nil {
+		m.fail(saveCtx, job, "", checkpointErr)
+		return
+	} else if ok && len(cp.Tasks) > 0 {
+		// 上次切片已把成员快照写入检查点：不要重新拉取成员列表（大列表可能翻很多页）。
+		job.Message = "从检查点继续归档"
+		job.Progress = 0.18
+		m.save(saveCtx, job)
+	} else {
+		job.Message = "正在获取列表成员"
+		job.Progress = 0.12
+		m.save(saveCtx, job)
+		members, err = m.collectArchiveMembersWithRecheck(ctx, saveCtx, job, pool.RecheckDisabledClients, func(cursor, viewer string) (xapi.UserPage, error) {
+			return pool.GetListMembersPage(ctx, list, cursor, viewer)
+		})
+		if err != nil {
+			if errors.Is(err, errYieldExecution) {
+				m.yieldJob(saveCtx, job, "成员列表分段获取中，稍后继续")
+				return
+			}
+			if isCancellation(ctx, err) {
+				m.handleInterrupt(ctx, saveCtx, job)
+				return
+			}
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+	}
+	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, members, &listEntity, 0.18, 0.94)
+	if err != nil {
+		if errors.Is(err, errYieldExecution) {
+			m.yieldJob(saveCtx, job, "分段执行中，稍后继续剩余用户")
+			return
+		}
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if ctx.Err() != nil {
+		m.handleInterrupt(ctx, saveCtx, job)
+		return
+	}
+	m.completeArchive(saveCtx, job, stats, 0)
+}
+
+func (m *Manager) processFollowing(ctx context.Context, saveCtx context.Context, job storage.Job) {
+	cfg, pool, err := m.xPool(saveCtx)
+	if err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	owner, err := pool.GetUserByInput(ctx, job.Input)
+	if err != nil {
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if _, err := m.store.UpsertUser(saveCtx, storageUser(owner)); err != nil {
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	var members []xapi.User
+	if cp, ok, checkpointErr := m.loadArchiveCheckpoint(saveCtx, job.ID); checkpointErr != nil {
+		m.fail(saveCtx, job, "", checkpointErr)
+		return
+	} else if ok && len(cp.Tasks) > 0 {
+		// 关注列表可能很大：恢复时直接使用检查点里的用户快照，不再重新翻页拉取。
+		job.Message = "从检查点继续归档"
+		job.Progress = 0.18
+		m.save(saveCtx, job)
+	} else {
+		job.Message = "正在获取关注用户"
+		job.Progress = 0.12
+		m.save(saveCtx, job)
+		members, err = m.collectArchiveMembersWithRecheck(ctx, saveCtx, job, pool.RecheckDisabledClients, func(cursor, viewer string) (xapi.UserPage, error) {
+			return pool.GetFollowingPage(ctx, owner, cursor, viewer)
+		})
+		if err != nil {
+			if errors.Is(err, errYieldExecution) {
+				m.yieldJob(saveCtx, job, "关注列表分段获取中，稍后继续")
+				return
+			}
+			if isCancellation(ctx, err) {
+				m.handleInterrupt(ctx, saveCtx, job)
+				return
+			}
+			m.fail(saveCtx, job, "", err)
+			return
+		}
+	}
+	stats, err := m.archiveUsers(ctx, saveCtx, job, cfg, pool, members, nil, 0.18, 0.94)
+	if err != nil {
+		if errors.Is(err, errYieldExecution) {
+			m.yieldJob(saveCtx, job, "分段执行中，稍后继续剩余用户")
+			return
+		}
+		if isCancellation(ctx, err) {
+			m.handleInterrupt(ctx, saveCtx, job)
+			return
+		}
+		m.fail(saveCtx, job, "", err)
+		return
+	}
+	if ctx.Err() != nil {
+		m.handleInterrupt(ctx, saveCtx, job)
+		return
+	}
+	m.completeArchive(saveCtx, job, stats, 0)
+}
+
+func (m *Manager) download(ctx context.Context, saveCtx context.Context, job storage.Job, mediaURL string, tweetID string, filenameHint string) (mediaDownloadResult, error) {
+	cfg, err := m.store.GetConfig(saveCtx)
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
+	// 与推文归档路径保持一致的去重键：去掉 ?tag= 这类易变参数，使直接媒体 URL 任务与
+	// 推文归档对同一媒体使用同一个 (tweet_id, media_url) 记录，重复执行时能直接跳过。
+	mediaURL = downloader.NormalizeMediaURL(mediaURL)
+	return m.downloadMedia(ctx, saveCtx, job, cfg, mediaURL, tweetID, "", filenameHint, isPhotoURL(mediaURL), time.Time{})
+}
+
+type mediaDownloadResult struct {
+	skipped     bool
+	unavailable bool
+}
+
+// FetchTweetWithAuth 在账号池存在可用 X 账号时通过已认证 GraphQL 拉取单条推文，
+// 用作公开 syndication 接口失败（私密推文/年龄限制/视频签名过期）时的回退路径。
+func (m *Manager) FetchTweetWithAuth(ctx context.Context, cfg config.AppConfig, tweetID string, options parser.ParseOptions) (parser.TweetData, error) {
+	if strings.TrimSpace(tweetID) == "" {
+		return parser.TweetData{}, errors.New("推文 ID 不能为空")
+	}
+	source, err := m.XSource(ctx, cfg)
+	if err != nil {
+		return parser.TweetData{}, err
+	}
+	if source == nil || source.Diagnostics().Available <= 0 {
+		return parser.TweetData{}, errors.New("没有可用 X Cookie")
+	}
+	return source.FetchTweet(ctx, tweetID, options)
+}
+
+func (m *Manager) downloadMedia(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
+	return m.downloadMediaWithContext(ctx, saveCtx, job, cfg, nil, nil, mediaURL, tweetID, dir, filenameHint, largePhoto, modTime, previewURLs...)
+}
+
+func (m *Manager) downloadMediaWithContext(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, frozenDoc *config.StorageDocument, tweetHint *parser.TweetData, mediaURL string, tweetID string, dir string, filenameHint string, largePhoto bool, modTime time.Time, previewURLs ...string) (mediaDownloadResult, error) {
+	var document config.StorageDocument
+	if frozenDoc != nil {
+		document = *frozenDoc
+	} else {
+		var err error
+		document, err = m.store.FreezeJobStorage(saveCtx, job.ID)
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
+	}
+	if document.Enabled {
+		return m.downloadAssetMediaWithTweet(ctx, saveCtx, job, cfg, document, tweetHint, mediaURL, tweetID, largePhoto, modTime, previewURLs...)
+	}
+	previewURL := ""
+	if len(previewURLs) > 0 {
+		previewURL = previewURLs[0]
+	}
+	// 媒体锁按媒体身份（而不是 URL 字符串）串行化：同一份媒体的不同 URL 写法、以及
+	// tweet_id 为空的直接媒体 URL 任务都落到同一把锁上，避免并发各自下载同一媒体、
+	// 或在已有媒体记录判定完成前同时落盘出 photo.jpg / photo(1).jpg 两份副本。
+	mediaKey := downloader.MediaIdentity(mediaURL)
+	release, err := m.lockMedia(ctx, mediaKey)
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
+	if release != nil {
+		defer release()
+	}
+	existing, unavailable, err := m.store.GetMediaDownloadState(saveCtx, tweetID, mediaURL)
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
+	if unavailable {
+		return mediaDownloadResult{skipped: true, unavailable: true}, nil
+	}
+	target, err := filestore.New(cfg)
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
+	if dir == "" {
+		dir = target.Root()
+	}
+	// 磁盘上已经有同一份媒体时直接跳过，不再下载（既不创建硬链接也不复制副本）。
+	skipped, err := m.skipArchivedMedia(ctx, saveCtx, job, cfg, target, existing, mediaKey, mediaURL, tweetID, previewURL)
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
+	if skipped {
+		return mediaDownloadResult{skipped: true}, nil
+	}
+	options := downloader.Options{
+		ModTime:           modTime,
+		LargePhoto:        largePhoto,
+		ProxyURL:          cfg.ProxyURL,
+		MaxFilenameLength: cfg.MaxFilenameLength,
+	}
+	if existing != nil {
+		// 已有下载记录时把 content_hash 传给下载器：跳过已存在文件时无需为算哈希重读
+		// 整个大文件（历史行为是 Skipped 路径写入空 hash）。
+		options.ExistingContentHash = strings.TrimSpace(existing.ContentHash)
+	}
+	if target.Type() == config.StorageLocal {
+		// 磁盘上的同名文件可能来自另一条推文（相同文本命名导致路径冲突）。只有 downloads 表
+		// 中已存在本推文+本媒体且 file_path 与该路径一致的记录，才认定该文件属于本次下载，
+		// 允许跳过/覆盖；否则视为他推文的文件，下载器会写入带编号后缀的路径，绝不复用。
+		options.ExistingFileOwner = func(path string) bool {
+			record, err := m.store.GetDownloadByTweetMedia(saveCtx, tweetID, mediaURL)
+			if err != nil || record == nil {
+				return false
+			}
+			return strings.TrimSpace(record.FilePath) != "" && filepath.Clean(record.FilePath) == filepath.Clean(path)
+		}
+	}
+	result, err := target.SaveMedia(ctx, m.downloader, mediaURL, dir, filenameHint, options)
+	if err != nil {
+		if isPermanentlyUnavailableMediaError(err) {
+			// 需要两次独立观察才标记为永久不可用：CDN 瞬时 404 不应让媒体半年不重试。
+			// 判断依据：failed_media 表中是否已有该 URL 的记录（首次下载失败时会写入）。
+			// 首次 → 只走正常失败流程（写 failed_media）；
+			// 二次 → 确认为永久不可用，写入 unavailable_media 黑名单并跳过。
+			previouslyFailed, checkErr := m.store.HasPermanentFailedMediaForURL(saveCtx, mediaURL)
+			if checkErr != nil {
+				log.Printf("check permanent failed media for %s: %v", mediaURL, checkErr)
+			} else if previouslyFailed {
+				// 二次确认 → 标记永久不可用。
+				if markErr := m.store.UpsertUnavailableMedia(saveCtx, storage.UnavailableMedia{
+					MediaURL: mediaURL,
+					TweetID:  tweetID,
+					Error:    err.Error(),
+				}); markErr != nil {
+					return mediaDownloadResult{}, fmt.Errorf("记录永久不可用媒体失败: %v: %w", markErr, err)
+				}
+				_, _ = m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()})
+				return mediaDownloadResult{skipped: true, unavailable: true}, nil
+			}
+			// 首次观察：走正常失败流程，不标记 unavailable_media。
+		}
+		return mediaDownloadResult{}, err
+	}
+	if result.Skipped {
+		record, err := m.store.CreateDownload(saveCtx, storage.DownloadRecord{
+			JobID:       job.ID,
+			TweetID:     tweetID,
+			MediaURL:    mediaURL,
+			ContentHash: result.ContentHash,
+			PreviewURL:  previewURL,
+			FilePath:    result.Path,
+			Bytes:       result.Bytes,
+		})
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
+		if !largePhoto {
+			m.ensureVideoPoster(ctx, cfg, target, &record, previewURL)
+		}
+		return mediaDownloadResult{skipped: true}, nil
+	}
+	if result.ContentHash != "" {
+		// 不同 URL 的媒体锁互不相干，内容判重与记录写入必须按哈希串行化，
+		// 避免两个任务同时查不到已有内容后各自保留一份文件。下载已完成，
+		// 使用 saveCtx 保证任务取消后仍能完成去重和入库。
+		releaseContent, err := m.lockMedia(saveCtx, "sha256:"+result.ContentHash)
+		if err != nil {
+			return mediaDownloadResult{}, err
+		}
+		defer releaseContent()
+	}
+	if skipped, err := m.skipSameContentMedia(ctx, saveCtx, job, cfg, target, result, mediaURL, tweetID, previewURL); err != nil {
+		return mediaDownloadResult{}, err
+	} else if skipped {
+		return mediaDownloadResult{skipped: true}, nil
+	}
+	record, err := m.store.CreateDownload(saveCtx, storage.DownloadRecord{
+		JobID:       job.ID,
+		TweetID:     tweetID,
+		MediaURL:    mediaURL,
+		ContentHash: result.ContentHash,
+		PreviewURL:  previewURL,
+		FilePath:    result.Path,
+		Bytes:       result.Bytes,
+	})
+	if err != nil {
+		return mediaDownloadResult{}, err
+	}
+	if !largePhoto {
+		m.ensureVideoPoster(ctx, cfg, target, &record, previewURL)
+	}
+	return mediaDownloadResult{}, nil
+}
+
+// skipArchivedMedia 判断本次要归档的媒体是否已经存在，命中时直接跳过：
+// 不下载、不创建硬链接、也不复制副本。
+//
+//  1. 本推文+本媒体已有记录且文件仍在 → 已归档，跳过（沿用既有行为）；
+//  2. 同一份媒体的其他副本（转推、引用推文与卡片媒体会复用同一条媒体 URL）中存在
+//     仍在磁盘上的文件时 → 视为已归档，跳过。
+//
+// 第 2 步按媒体身份键复用既有下载记录的 file_path：同一媒体内容只保留一份本地文件，
+// 新记录指向已有文件路径。返回 true 表示本次已跳过。
+func (m *Manager) skipArchivedMedia(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, target filestore.Store, existing *storage.DownloadRecord, mediaKey string, mediaURL string, tweetID string, previewURL string) (bool, error) {
+	if existing != nil {
+		if path := strings.TrimSpace(existing.FilePath); path != "" {
+			info, err := os.Stat(path)
+			if err != nil && !os.IsNotExist(err) {
+				return false, err
+			}
+			if err == nil && info.Mode().IsRegular() {
+				// 已下载过的媒体也要补预览：历史记录的 preview_url 与本地海报可能缺失，
+				// 用本次解析重新读到的预览图地址回填（失败只记日志，不影响任务）。
+				m.ensureVideoPoster(ctx, cfg, target, existing, previewURL)
+				return true, nil
+			}
+		}
+	}
+	for offset := 0; ; offset += storage.MaxMediaCopyLookup {
+		copies, err := m.store.FindDownloadsByMediaKeyPage(saveCtx, mediaKey, storage.MaxMediaCopyLookup, offset)
+		if err != nil {
+			return false, err
+		}
+		for _, copy := range copies {
+			path := strings.TrimSpace(copy.FilePath)
+			archived, size, err := archivedFileState(path)
+			if err != nil {
+				return false, err
+			}
+			if !archived {
+				continue
+			}
+			record, err := m.store.CreateDownload(saveCtx, storage.DownloadRecord{
+				JobID:       job.ID,
+				TweetID:     tweetID,
+				MediaURL:    mediaURL,
+				ContentHash: copy.ContentHash,
+				PreviewURL:  previewURL,
+				FilePath:    filepath.Clean(path),
+				Bytes:       size,
+			})
+			if err != nil {
+				return false, err
+			}
+			m.ensureVideoPoster(ctx, cfg, target, &record, previewURL)
+			return true, nil
+		}
+		if len(copies) < storage.MaxMediaCopyLookup {
+			return false, nil
+		}
+	}
+}
+
+func (m *Manager) skipSameContentMedia(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, target filestore.Store, result downloader.Result, mediaURL string, tweetID string, previewURL string) (bool, error) {
+	contentHash := strings.TrimSpace(result.ContentHash)
+	if contentHash == "" || strings.TrimSpace(result.Path) == "" {
+		return false, nil
+	}
+	resultPath := filepath.Clean(result.Path)
+	resultInfo, err := os.Stat(resultPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for offset := 0; ; offset += storage.MaxMediaCopyLookup {
+		copies, err := m.store.FindDownloadsByContentHashPage(saveCtx, contentHash, storage.MaxMediaCopyLookup, offset)
+		if err != nil {
+			return false, err
+		}
+		for _, copy := range copies {
+			path := strings.TrimSpace(copy.FilePath)
+			if path == "" || filepath.Clean(path) == resultPath {
+				continue
+			}
+			copyInfo, err := os.Stat(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			if !copyInfo.Mode().IsRegular() {
+				continue
+			}
+			// 大小写不敏感文件系统或符号链接/同一 inode 不能当作两个独立副本，
+			// 否则 os.Remove 会把磁盘上唯一一份文件删掉。
+			if os.SameFile(resultInfo, copyInfo) {
+				continue
+			}
+			if err := os.Remove(resultPath); err != nil && !os.IsNotExist(err) {
+				return false, err
+			}
+			record, err := m.store.CreateDownload(saveCtx, storage.DownloadRecord{
+				JobID:       job.ID,
+				TweetID:     tweetID,
+				MediaURL:    mediaURL,
+				ContentHash: contentHash,
+				PreviewURL:  previewURL,
+				FilePath:    filepath.Clean(path),
+				Bytes:       copyInfo.Size(),
+			})
+			if err != nil {
+				return false, err
+			}
+			m.ensureVideoPoster(ctx, cfg, target, &record, previewURL)
+			return true, nil
+		}
+		if len(copies) < storage.MaxMediaCopyLookup {
+			return false, nil
+		}
+	}
+}
+
+// archivedFileState 报告 path 处是否已经放着普通文件，并返回其字节数。
+func archivedFileState(path string) (bool, int64, error) {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, 0, nil
+	}
+	return true, info.Size(), nil
+}
+
+// keyLock 是按 key 串行化的令牌锁，带 waiter 计数（持有者 + 等待者）。在无人持有时从
+// map 中淘汰，避免 mediaLocks/userLocks 随处理过的媒体/用户数无界增长。计数在父 mutex
+// 下增减，确保淘汰时不会有等待者滞留在旧 channel 上。
+type keyLock struct {
+	ch      chan struct{}
+	waiters int
+}
+
+func (m *Manager) lockMedia(ctx context.Context, mediaKey string) (func(), error) {
+	if mediaKey == "" {
+		return nil, nil
+	}
+	key := mediaKey
+	m.mediaMu.Lock()
+	lk, ok := m.mediaLocks[key]
+	if !ok {
+		lk = &keyLock{ch: make(chan struct{}, 1)}
+		lk.ch <- struct{}{}
+		m.mediaLocks[key] = lk
+	}
+	lk.waiters++
+	m.mediaMu.Unlock()
+
+	select {
+	case <-lk.ch:
+		return func() { m.releaseKeyLock(&m.mediaMu, m.mediaLocks, key, lk) }, nil
+	case <-ctx.Done():
+		m.abortKeyLock(&m.mediaMu, m.mediaLocks, key, lk)
+		return nil, ctx.Err()
+	}
+}
+
+// releaseKeyLock 归还令牌；若已无等待者则从 map 淘汰该 key，否则把令牌交给下一个等待者。
+func (m *Manager) releaseKeyLock(mu *sync.Mutex, table map[string]*keyLock, key string, lk *keyLock) {
+	mu.Lock()
+	lk.waiters--
+	if lk.waiters <= 0 {
+		delete(table, key)
+	} else {
+		lk.ch <- struct{}{}
+	}
+	mu.Unlock()
+}
+
+// abortKeyLock 在等待者因 ctx 取消而放弃时递减计数，并在无人持有/等待时淘汰。
+func (m *Manager) abortKeyLock(mu *sync.Mutex, table map[string]*keyLock, key string, lk *keyLock) {
+	mu.Lock()
+	lk.waiters--
+	if lk.waiters <= 0 {
+		delete(table, key)
+	}
+	mu.Unlock()
+}
+
+type archiveStats struct {
+	Users      int
+	Tweets     int
+	Downloaded int
+	// SkippedUsers / SkippedMedia 分开统计：前者是"没有被归档的用户"（重复、blocked/muted、
+	// 等待中的 list 成员），后者是"没有重新下载的媒体"（本地已有）。对外文案仍只展示合计，
+	// 保持 Job.Message 的 "跳过 N" 形状不变，避免破坏前端展示契约。
+	SkippedUsers int
+	SkippedMedia int
+	Failed       int
+	Issues       []string
+}
+
+// jobMetrics 汇总单个任务从入队到终态的接口/翻页/让出与耗时指标。任务分段或限流
+// 重排后会跨多次执行累计；进程重启时丢弃，终态日志只用于调参，不参与业务判断。
+type jobMetrics struct {
+	APIRequests     int
+	Pages           int
+	RateLimitYields int
+	Segments        int
+	APITime         time.Duration
+	DownloadTime    time.Duration
+}
+
+func (m *Manager) addJobMetrics(jobID int64, delta jobMetrics) {
+	if jobID == 0 {
+		return
+	}
+	m.metricsMu.Lock()
+	current := m.metrics[jobID]
+	current.APIRequests += delta.APIRequests
+	current.Pages += delta.Pages
+	current.RateLimitYields += delta.RateLimitYields
+	current.Segments += delta.Segments
+	current.APITime += delta.APITime
+	current.DownloadTime += delta.DownloadTime
+	m.metrics[jobID] = current
+	m.metricsMu.Unlock()
+}
+
+func (m *Manager) logJobMetrics(job storage.Job) {
+	m.metricsMu.Lock()
+	metrics, ok := m.metrics[job.ID]
+	if ok {
+		delete(m.metrics, job.ID)
+	}
+	m.metricsMu.Unlock()
+	if !ok {
+		return
+	}
+	log.Printf("job %d metrics: kind=%s status=%s api_requests=%d pages=%d rate_limit_yields=%d segments=%d api_time=%s download_time=%s",
+		job.ID, job.Kind, job.Status, metrics.APIRequests, metrics.Pages,
+		metrics.RateLimitYields, metrics.Segments,
+		metrics.APITime.Round(time.Millisecond), metrics.DownloadTime.Round(time.Millisecond))
+}
+
+// skipped 是跳过总数的对外口径（Job.Message 用）。
+func (s archiveStats) skipped() int { return s.SkippedUsers + s.SkippedMedia }
+
+// merge 把一批（一页或一个用户）的统计累加进来。
+func (s *archiveStats) merge(delta archiveStats) {
+	s.Users += delta.Users
+	s.Tweets += delta.Tweets
+	s.Downloaded += delta.Downloaded
+	s.SkippedUsers += delta.SkippedUsers
+	s.SkippedMedia += delta.SkippedMedia
+	s.Failed += delta.Failed
+	s.Issues = append(s.Issues, delta.Issues...)
+}
+
+type archiveUserTask struct {
+	index        int
+	order        int
+	missingMedia int
+	primaryOnly  bool
+	user         xapi.User
+}
+
+func (m *Manager) xPool(ctx context.Context) (config.AppConfig, xapi.Source, error) {
+	cfg, err := m.store.GetConfig(ctx)
+	if err != nil {
+		return config.AppConfig{}, nil, err
+	}
+	source, err := m.XSource(ctx, cfg)
+	return cfg, source, err
+}
+
+// XSourceFactory 构建 X 数据源。cfg 是当前生效配置（已套用环境变量覆盖）。
+type XSourceFactory func(ctx context.Context, cfg config.AppConfig) (xapi.Source, error)
+
+// SetXSourceFactory 替换 X 数据源实现。启动代码按 OPEN_XDOWNLOAD_SCRAPER 注入：
+// 默认（xscrape）注入 xscrape 引擎，显式 legacy 时保留 NewManager 预置的 xclient
+// 工厂。替换工厂会丢弃旧缓存。
+func (m *Manager) SetXSourceFactory(factory XSourceFactory) {
+	m.xSourceMu.Lock()
+	defer m.xSourceMu.Unlock()
+	m.xSourceFactory = factory
+	m.cachedSource = nil
+	m.xSourceKey = ""
+}
+
+// InvalidateXSource 清除缓存的 X 数据源，使下一次 XSource(cfg) 用当前工厂重建。
+// 账号池（x_accounts）变更后由账号管理 HTTP 层调用；缓存键只含全局代理，账号变化
+// 只能通过这里触发重建。
+func (m *Manager) InvalidateXSource() {
+	m.xSourceMu.Lock()
+	defer m.xSourceMu.Unlock()
+	m.cachedSource = nil
+	m.xSourceKey = ""
+}
+
+// NewXSource 用当前工厂构建一个不进入缓存的新 source，供 /api/auth/check 等
+// 非破坏性探测使用（探测会 disable 账号，不能打在生产池上）。
+func (m *Manager) NewXSource(ctx context.Context, cfg config.AppConfig) (xapi.Source, error) {
+	m.xSourceMu.Lock()
+	factory := m.xSourceFactory
+	m.xSourceMu.Unlock()
+	if factory == nil {
+		return nil, errors.New("X 数据源还没有初始化")
+	}
+	return factory(ctx, cfg)
+}
+
+// XSource shares credential cooldowns and successful checks with running jobs.
+func (m *Manager) XSource(ctx context.Context, cfg config.AppConfig) (xapi.Source, error) {
+	key := xPoolConfigKey(cfg)
+	m.xSourceMu.Lock()
+	defer m.xSourceMu.Unlock()
+	if m.cachedSource != nil && m.xSourceKey == key {
+		return m.cachedSource, nil
+	}
+	if m.xSourceFactory == nil {
+		return nil, errors.New("X 数据源还没有初始化")
+	}
+	source, err := m.xSourceFactory(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	m.cachedSource = source
+	m.xSourceKey = key
+	return source, nil
+}
+
+// xPoolConfigKey 是缓存 Source 的键：只含全局代理。账号变化由 InvalidateXSource 处理，
+// 运行时不再读取已废弃的 Cookie 配置字段。
+func xPoolConfigKey(cfg config.AppConfig) string {
+	return cfg.ProxyURL
+}
+
+// archiveCheckpointTask 是 archiveUserTask 的可序列化形式（检查点需要跨进程恢复）。
+type archiveCheckpointTask struct {
+	Index        int       `json:"index"`
+	Order        int       `json:"order"`
+	MissingMedia int       `json:"missingMedia"`
+	PrimaryOnly  bool      `json:"primaryOnly"`
+	User         xapi.User `json:"user"`
+}
+
+// archiveCheckpoint 保存列表/关注归档的分段进度。Tasks 只在首次建立时排序一次，
+// 后续切片按同一顺序继续，避免每次重新排序导致已处理用户被重排/重复。
+type archiveCheckpoint struct {
+	// Tasks 只用于兼容旧检查点（任务表与进度同 payload）。新写入走
+	// archiveCheckpointProgress，任务快照单独存 job_checkpoint_tasks。
+	Tasks   []archiveCheckpointTask `json:"tasks,omitempty"`
+	Next    int                     `json:"next"`
+	Stats   archiveStats            `json:"stats"`
+	Members *memberCheckpoint       `json:"members,omitempty"`
+	Replay  *tweetMediaReplay       `json:"replay,omitempty"`
+}
+
+// archiveCheckpointProgress 是每个用户边界写入的进度部分（完整检查点状态的全部
+// 可变字段，不含任务表）。
+type archiveCheckpointProgress struct {
+	Next    int               `json:"next"`
+	Stats   archiveStats      `json:"stats"`
+	Members *memberCheckpoint `json:"members,omitempty"`
+	Replay  *tweetMediaReplay `json:"replay,omitempty"`
+}
+
+func (cp archiveCheckpoint) progress() archiveCheckpointProgress {
+	return archiveCheckpointProgress{Next: cp.Next, Stats: cp.Stats, Members: cp.Members, Replay: cp.Replay}
+}
+
+func checkpointTasks(tasks []archiveUserTask) []archiveCheckpointTask {
+	items := make([]archiveCheckpointTask, len(tasks))
+	for i, task := range tasks {
+		items[i] = archiveCheckpointTask{
+			Index:        task.index,
+			Order:        task.order,
+			MissingMedia: task.missingMedia,
+			PrimaryOnly:  task.primaryOnly,
+			User:         task.user,
+		}
+	}
+	return items
+}
+
+func (cp archiveCheckpoint) userTasks() []archiveUserTask {
+	tasks := make([]archiveUserTask, len(cp.Tasks))
+	for i, item := range cp.Tasks {
+		tasks[i] = archiveUserTask{
+			index:        item.Index,
+			order:        item.Order,
+			missingMedia: item.MissingMedia,
+			primaryOnly:  item.PrimaryOnly,
+			user:         item.User,
+		}
+	}
+	return tasks
+}
+
+// loadArchiveCheckpointProgress 仅加载检查点进度（Next/Stats/Members/Replay），
+// 不读取 job_checkpoint_tasks 表，避免在 saveArchiveCheckpoint 等高频路径
+// 产生 O(用户数²) 的整表反序列化与读放大。
+func (m *Manager) loadArchiveCheckpointProgress(ctx context.Context, jobID int64) (archiveCheckpoint, bool, error) {
+	payload, ok, err := m.store.LoadJobCheckpoint(ctx, jobID)
+	if err != nil {
+		return archiveCheckpoint{}, false, err
+	}
+	if !ok {
+		return archiveCheckpoint{}, false, nil
+	}
+	var cp archiveCheckpoint
+	if err := json.Unmarshal(payload, &cp); err != nil {
+		return m.discardCorruptCheckpoint(ctx, jobID, err)
+	}
+	return cp, true, nil
+}
+
+func (m *Manager) loadArchiveCheckpoint(ctx context.Context, jobID int64) (archiveCheckpoint, bool, error) {
+	payload, ok, err := m.store.LoadJobCheckpoint(ctx, jobID)
+	if err != nil {
+		return archiveCheckpoint{}, false, err
+	}
+	tasksPayload, tasksOK, err := m.store.LoadJobCheckpointTasks(ctx, jobID)
+	if err != nil {
+		return archiveCheckpoint{}, false, err
+	}
+	if !ok && !tasksOK {
+		return archiveCheckpoint{}, false, nil
+	}
+	var cp archiveCheckpoint
+	if ok {
+		if err := json.Unmarshal(payload, &cp); err != nil {
+			return m.discardCorruptCheckpoint(ctx, jobID, err)
+		}
+	}
+	if tasksOK {
+		// 任务表单独存储；进度 payload 里不再带 tasks（旧检查点仍可能带，作为回退）。
+		var tasks []archiveCheckpointTask
+		if err := json.Unmarshal(tasksPayload, &tasks); err != nil {
+			return m.discardCorruptCheckpoint(ctx, jobID, err)
+		}
+		cp.Tasks = tasks
+	}
+	return cp, true, nil
+}
+
+// discardCorruptCheckpoint 丢弃损坏的检查点后从头开始（媒体去重保证不会产生重复文件）。
+func (m *Manager) discardCorruptCheckpoint(ctx context.Context, jobID int64, cause error) (archiveCheckpoint, bool, error) {
+	log.Printf("job %d: discard corrupt archive checkpoint: %v", jobID, cause)
+	_ = m.store.DeleteJobCheckpoint(ctx, jobID)
+	m.clearCheckpointTasksCache(jobID)
+	return archiveCheckpoint{}, false, nil
+}
+
+func (m *Manager) clearCheckpointTasksCache(jobID int64) {
+	m.checkpointTasksMu.Lock()
+	if m.checkpointTasksCache.loaded && (jobID == 0 || m.checkpointTasksCache.jobID == jobID) {
+		m.checkpointTasksCache = checkpointTasksSnapshot{}
+	}
+	m.checkpointTasksMu.Unlock()
+}
+
+func (m *Manager) saveArchiveCheckpoint(ctx context.Context, jobID int64, tasks []archiveUserTask, next int, stats archiveStats) error {
+	if next < 0 {
+		next = 0
+	}
+	if next > len(tasks) {
+		next = len(tasks)
+	}
+	cp, _, err := m.loadArchiveCheckpointProgress(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	cp.Next, cp.Stats = next, stats
+	cp.Members = nil
+	cp.Tasks = nil
+	if cp.Replay != nil && (next == len(tasks) || cp.Replay.UserID != tasks[next].user.ID) {
+		cp.Replay = nil
+	}
+	if err := m.persistCheckpointTasks(ctx, jobID, tasks); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(cp.progress())
+	if err != nil {
+		return err
+	}
+	return m.store.SaveJobCheckpoint(ctx, jobID, payload)
+}
+
+// persistCheckpointTasks 写入任务表快照；同一任务切片只序列化/写入一次。
+// 列表/关注归档每完成一个用户都会调用 saveArchiveCheckpoint，而任务切片在整轮
+// 归档中不变——重复重写整张表是 O(用户数²) 的写放大。
+func (m *Manager) persistCheckpointTasks(ctx context.Context, jobID int64, tasks []archiveUserTask) error {
+	m.checkpointTasksMu.Lock()
+	cached := m.checkpointTasksCache
+	m.checkpointTasksMu.Unlock()
+	if cached.loaded && cached.jobID == jobID && cached.count == len(tasks) &&
+		(len(tasks) == 0 || &tasks[0] == cached.first) {
+		return nil
+	}
+	payload, err := json.Marshal(checkpointTasks(tasks))
+	if err != nil {
+		return err
+	}
+	if err := m.store.SaveJobCheckpointTasks(ctx, jobID, payload); err != nil {
+		return err
+	}
+	var first *archiveUserTask
+	if len(tasks) > 0 {
+		first = &tasks[0]
+	}
+	m.checkpointTasksMu.Lock()
+	m.checkpointTasksCache = checkpointTasksSnapshot{jobID: jobID, first: first, count: len(tasks), loaded: true}
+	m.checkpointTasksMu.Unlock()
+	return nil
+}
+
+// yieldJob 在安全边界把任务放回队列并立即允许再次领取。刷新 enqueued_at 让其他
+// 排队任务先获得执行槽；与本任务自身的检查点配合，恢复时不会重做已提交的用户。
+func (m *Manager) yieldJob(ctx context.Context, job storage.Job, message string) {
+	var updated *storage.Job
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		updated, err = m.store.RequeueJobAt(ctx, job.ID, time.Now().UTC(), message)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+	}
+	if err != nil {
+		log.Printf("yield job %d: %v", job.ID, err)
+		job.Status = storage.JobFailed
+		job.Error = fmt.Sprintf("任务重新入队失败: %v", err)
+		job.Message = "任务无法重新入队，已终止"
+		m.save(ctx, job)
+		return
+	}
+	if updated != nil {
+		m.addJobMetrics(job.ID, jobMetrics{Segments: 1})
+		m.publishJob(ctx, "job.updated", *updated)
+	}
+}
+
+func (m *Manager) archiveUsers(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, users []xapi.User, listEntity *storage.ListEntity, start float64, end float64) (archiveStats, error) {
+	stats := archiveStats{}
+	var tasks []archiveUserTask
+	completed := 0
+	resumed := false
+
+	// 优先从检查点恢复：上一轮切片已完成的数据/失败队列都已提交，直接续跑。
+	if cp, ok, err := m.loadArchiveCheckpoint(saveCtx, job.ID); err != nil {
+		return stats, err
+	} else if ok && len(cp.Tasks) > 0 {
+		tasks = cp.userTasks()
+		stats = cp.Stats
+		completed = cp.Next
+		if completed > len(tasks) {
+			completed = len(tasks)
+		}
+		resumed = true
+	}
+
+	hasPrimary := pool != nil && pool.HasPrimary()
+	if !resumed {
+		if len(users) == 0 {
+			return stats, nil
+		}
+		if job.BatchSize > 0 && job.ArchiveMode.IncludesTweets() {
+			syncedAt, err := m.store.ListTweetSyncUpdatedAt(saveCtx)
+			if err != nil {
+				return stats, err
+			}
+			seenBatch := make(map[string]struct{}, len(users))
+			for _, user := range users {
+				if user.ID == "" {
+					continue
+				}
+				if _, ok := seenBatch[user.ID]; ok {
+					stats.SkippedUsers++
+					continue
+				}
+				seenBatch[user.ID] = struct{}{}
+				if shouldSkipArchiveUser(user, hasPrimary) {
+					stats.SkippedUsers++
+					stats.Issues = append(stats.Issues, fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(user)))
+					if touchErr := m.store.TouchTweetSync(saveCtx, user.ID); touchErr != nil {
+						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(user), touchErr)
+					}
+				}
+			}
+			users = selectArchiveBatchWithPrimary(users, syncedAt, job.BatchSize, hasPrimary)
+			if len(users) == 0 {
+				return stats, nil
+			}
+		} else if job.ArchiveMode.IncludesTweets() {
+			seenSkipped := make(map[string]struct{}, len(users))
+			for _, user := range users {
+				if user.ID == "" || !shouldSkipArchiveUser(user, hasPrimary) {
+					continue
+				}
+				if _, ok := seenSkipped[user.ID]; ok {
+					continue
+				}
+				seenSkipped[user.ID] = struct{}{}
+				if touchErr := m.store.TouchTweetSync(saveCtx, user.ID); touchErr != nil {
+					log.Printf("touch tweet sync for @%s: %v", fallbackUserName(user), touchErr)
+				}
+			}
+		}
+		var skippedUsers int
+		var skippedIssues []string
+		var err error
+		tasks, skippedUsers, skippedIssues, err = m.archiveUserTasksWithPrimary(ctx, cfg, users, hasPrimary)
+		if err != nil {
+			return stats, err
+		}
+		stats.SkippedUsers += skippedUsers
+		stats.Issues = append(stats.Issues, skippedIssues...)
+		if len(tasks) == 0 {
+			return stats, nil
+		}
+		if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, 0, stats); err != nil {
+			return stats, err
+		}
+	}
+
+	progressJob := job
+
+	addStats := func(delta archiveStats) {
+		stats.Tweets += delta.Tweets
+		stats.Downloaded += delta.Downloaded
+		stats.SkippedUsers += delta.SkippedUsers
+		stats.SkippedMedia += delta.SkippedMedia
+		stats.Failed += delta.Failed
+		stats.Issues = append(stats.Issues, delta.Issues...)
+	}
+
+	lastProgressWrite := time.Time{}
+	// saveProgress 用于进度类中间状态，按 progressWriteInterval 节流（P1），丢弃中间
+	// 更新不会影响正确性：终态由 finishTask/completeArchive 即时写入。
+	saveProgress := func(status storage.JobStatus, message string) {
+		if now := time.Now(); now.Sub(lastProgressWrite) < progressWriteInterval {
+			return
+		} else {
+			lastProgressWrite = now
+		}
+		progressJob.Status = status
+		progressJob.Progress = start + (end-start)*float64(completed)/float64(len(tasks))
+		progressJob.Message = message
+		progressJob.Error = ""
+		m.save(saveCtx, progressJob)
+	}
+	// finishTask 每完成一个用户即时写入：写放大主要来自"每个媒体"的进度保存；
+	// 每用户的完成事件频率低，即时写入可让进度条保持准确。
+	finishTask := func(done int) error {
+		completed = done
+		stats.Users++
+		progressJob.Status = storage.JobResolving
+		progressJob.Progress = start + (end-start)*float64(completed)/float64(len(tasks))
+		progressJob.Message = fmt.Sprintf("已同步用户 %d/%d", completed, len(tasks))
+		progressJob.Error = ""
+		m.save(saveCtx, progressJob)
+		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, done, stats)
+	}
+
+	deferredPrimary := map[string]bool{}
+	canDeferPrimaryRateLimit := func(idx int, task archiveUserTask) bool {
+		if (!task.primaryOnly && !task.user.Protected) || deferredPrimary[task.user.ID] || pool == nil {
+			return false
+		}
+		hasPublicRemaining := false
+		for j := idx + 1; j < len(tasks); j++ {
+			if !tasks[j].primaryOnly && !tasks[j].user.Protected {
+				hasPublicRemaining = true
+				break
+			}
+		}
+		if !hasPublicRemaining {
+			return false
+		}
+		return pool.Diagnostics().Available > 1
+	}
+	deferPrimaryTask := func(idx int) error {
+		moved := tasks[idx]
+		deferredPrimary[moved.user.ID] = true
+		copy(tasks[idx:], tasks[idx+1:])
+		tasks[len(tasks)-1] = moved
+		for i := idx; i < len(tasks); i++ {
+			tasks[i].order = i
+		}
+		m.clearCheckpointTasksCache(job.ID)
+		return m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, idx, stats)
+	}
+
+	sliceStart := time.Now()
+	sliceStartIndex := completed
+	for index := completed; index < len(tasks); index++ {
+		task := tasks[index]
+		// 只在用户边界让出：本用户的数据与失败队列已提交，下一个切片从这里继续。
+		// 至少处理一个用户，避免预算为 0 时在同一位置反复让出。
+		if index > sliceStartIndex && time.Since(sliceStart) >= archiveSliceBudget {
+			if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats); err != nil {
+				return stats, err
+			}
+			return stats, errYieldExecution
+		}
+		if err := ctx.Err(); err != nil {
+			// 关停/取消：尽力保存边界进度，恢复时不必从头开始。
+			_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats)
+			return stats, err
+		}
+		saveProgress(
+			storage.JobResolving,
+			fmt.Sprintf("同步用户 %d/%d @%s", task.order+1, len(tasks), fallbackUserName(task.user)),
+		)
+		if task.user.Protected && task.user.ID != "" && pool != nil && pool.HasPrimary() {
+			// 私密时间线固定使用主账号；在主循环内按用户惰性刷新关系，支持检查点断点续跑。
+			refreshed, err := pool.GetUserByIDAsPrimary(ctx, task.user.ID)
+			if err != nil {
+				_, limited := xapi.RateLimitRetryAt(err)
+				if limited && canDeferPrimaryRateLimit(index, task) {
+					if cpErr := deferPrimaryTask(index); cpErr != nil {
+						return stats, cpErr
+					}
+					index--
+					continue
+				}
+				if limited || isCancellation(ctx, err) || shouldAbortArchiveUsers(err) {
+					_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats)
+					return stats, err
+				}
+				stats.Failed++
+				stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的主账号关系失败: %v", fallbackUserName(task.user), err))
+				if job.ArchiveMode.IncludesTweets() {
+					if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
+						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
+					}
+				}
+				if err := finishTask(index + 1); err != nil {
+					return stats, err
+				}
+				continue
+			}
+			task.user = refreshed
+			if task.user.Blocking || task.user.Muting {
+				stats.SkippedUsers++
+				stats.Issues = append(stats.Issues, fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(task.user)))
+				if job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
+					if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
+						log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
+					}
+				}
+				completed = index + 1
+				if err := m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index+1, stats); err != nil {
+					return stats, err
+				}
+				continue
+			}
+		}
+		delta, err := m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, task.user, listEntity, func(message string) {
+			saveProgress(storage.JobDownloading, message)
+		}, func() bool { return time.Since(sliceStart) >= archiveSliceBudget })
+		addStats(delta)
+		if err != nil {
+			if _, limited := xapi.RateLimitRetryAt(err); limited && canDeferPrimaryRateLimit(index, task) {
+				if cpErr := deferPrimaryTask(index); cpErr != nil {
+					return stats, cpErr
+				}
+				index--
+				continue
+			}
+			var pathError *os.PathError
+			var linkError *os.LinkError
+			// 单个用户的时间线 401（私密/深翻页）而 Cookie 仍通过 /home 校验：只算该用户失败。
+			userUnauthorized := !isCancellation(ctx, err) && xapi.IsUnauthorized(err) &&
+				pool.RecheckDisabledClients(ctx)
+			if !userUnauthorized && (isCancellation(ctx, err) || shouldAbortArchiveUsers(err) ||
+				(!errors.Is(err, errUserDirectoryConflict) && !errors.As(err, &pathError) && !errors.As(err, &linkError))) {
+				// 限流中止等：保存已完成用户，任务重新入队后从下一个用户继续。
+				_ = m.saveArchiveCheckpoint(saveCtx, job.ID, tasks, index, stats)
+				return stats, err
+			}
+			// 单用户文件系统错误记录后继续；存储等基础设施错误必须上抛。
+			stats.Failed++
+			stats.Issues = append(stats.Issues, fmt.Sprintf("归档 @%s 失败: %v", fallbackUserName(task.user), err))
+			log.Printf("archiveUser @%s: %v", fallbackUserName(task.user), err)
+			if job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
+				if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
+					log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
+				}
+			}
+			if err := finishTask(index + 1); err != nil {
+				return stats, err
+			}
+			continue
+		}
+		if delta.Failed > 0 && job.ArchiveMode.IncludesTweets() && task.user.ID != "" {
+			if touchErr := m.store.TouchTweetSync(saveCtx, task.user.ID); touchErr != nil {
+				log.Printf("touch tweet sync for @%s: %v", fallbackUserName(task.user), touchErr)
+			}
+		}
+		if err := finishTask(index + 1); err != nil {
+			return stats, err
+		}
+	}
+	// 全部用户完成：删除检查点，下一次运行重新获取/排序。
+	if err := m.store.DeleteJobCheckpoint(saveCtx, job.ID); err != nil {
+		return stats, err
+	}
+	m.clearCheckpointTasksCache(job.ID)
+	return stats, nil
+}
+
+// archiveUserTasks 过滤/去重待归档用户，返回任务列表、被跳过的用户数以及跳过的原因
+// 条目（blocked/muted 以前被静默丢弃，现在计入 SkippedUsers + Issues，便于排障）。
+func (m *Manager) archiveUserTasks(ctx context.Context, cfg config.AppConfig, users []xapi.User) ([]archiveUserTask, int, []string, error) {
+	return m.archiveUserTasksWithPrimary(ctx, cfg, users, false)
+}
+
+func (m *Manager) archiveUserTasksWithPrimary(ctx context.Context, cfg config.AppConfig, users []xapi.User, hasPrimary bool) ([]archiveUserTask, int, []string, error) {
+	seen := map[string]struct{}{}
+	tasks := make([]archiveUserTask, 0, len(users))
+	userIDs := make([]string, 0, len(users))
+	skipped := 0
+	issues := []string{}
+	for index, user := range users {
+		if err := ctx.Err(); err != nil {
+			return nil, skipped, issues, err
+		}
+		if user.ID == "" {
+			continue
+		}
+		if shouldSkipArchiveUser(user, hasPrimary) {
+			skipped++
+			issues = append(issues, fmt.Sprintf("跳过 @%s 的归档: 用户屏蔽或静音了本账号", fallbackUserName(user)))
+			continue
+		}
+		if _, ok := seen[user.ID]; ok {
+			skipped++
+			continue
+		}
+		seen[user.ID] = struct{}{}
+		tasks = append(tasks, archiveUserTask{
+			index: index,
+			user:  user,
+		})
+		userIDs = append(userIDs, user.ID)
+	}
+	mediaCounts, err := m.store.UserEntityMediaCounts(ctx, userIDs)
+	if err != nil {
+		return nil, skipped, issues, err
+	}
+	for index := range tasks {
+		user := tasks[index].user
+		missingMedia := user.MediaCount
+		if archived, ok := mediaCounts[user.ID]; ok {
+			missingMedia = max(0, user.MediaCount-archived)
+		}
+		tasks[index].missingMedia = missingMedia
+		tasks[index].primaryOnly = user.Protected && user.Following
+	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		if tasks[i].primaryOnly != tasks[j].primaryOnly {
+			return tasks[i].primaryOnly
+		}
+		if tasks[i].missingMedia != tasks[j].missingMedia {
+			return tasks[i].missingMedia > tasks[j].missingMedia
+		}
+		return tasks[i].index < tasks[j].index
+	})
+	for index := range tasks {
+		tasks[index].order = index
+	}
+	return tasks, skipped, issues, nil
+}
+
+func (m *Manager) archiveUser(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, updateDownloading func(message string)) (archiveStats, error) {
+	return m.archiveUserWithBudget(ctx, saveCtx, job, cfg, pool, user, listEntity, updateDownloading, nil)
+}
+
+// archiveUserWithBudget 是 archiveUser 的带时间预算版本。shouldYield 非空时，媒体
+// 时间线每处理完一页就检查一次；到预算后在页边界保存游标并返回 errYieldExecution，
+// 让大账号不必一次占满唯一执行槽。
+func (m *Manager) archiveUserWithBudget(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, listEntity *storage.ListEntity, updateDownloading func(message string), shouldYield func() bool) (archiveStats, error) {
+	stats := archiveStats{}
+	release, waited, err := m.lockUser(ctx, user.ID)
+	if err != nil {
+		return stats, err
+	}
+	defer release()
+
+	if _, err := m.store.UpsertUser(saveCtx, storageUser(user)); err != nil {
+		return stats, err
+	}
+	document, err := m.store.FreezeJobStorage(saveCtx, job.ID)
+	if err != nil {
+		return stats, err
+	}
+	target, err := filestore.New(cfg)
+	if err != nil {
+		return stats, err
+	}
+	entity, dir, err := m.ensureUserEntityWithDocument(saveCtx, target, document, user)
+	if err != nil {
+		return stats, err
+	}
+	stats.Users++
+	if listEntity != nil && dir != "" {
+		if err := m.ensureUserLinkWithStore(saveCtx, target, *listEntity, user, dir); err != nil {
+			var databaseError interface{ Code() int }
+			if errors.As(err, &databaseError) {
+				return stats, err
+			}
+			stats.Failed++
+			stats.Issues = append(stats.Issues, fmt.Sprintf("创建 @%s 的归档链接失败: %v", fallbackUserName(user), err))
+		}
+	}
+	if waited {
+		stats.SkippedUsers++
+		return stats, nil
+	}
+	if user.Protected && !user.Following {
+		if cfg.AutoFollowProtected && !user.Requested && pool != nil && pool.HasPrimary() {
+			_ = pool.FollowUserAsPrimary(ctx, user)
+		}
+		if job.ArchiveMode.IncludesTweets() {
+			if err := m.store.TouchTweetSync(saveCtx, user.ID); err != nil {
+				log.Printf("touch tweet sync for @%s: %v", fallbackUserName(user), err)
+			}
+		}
+		return stats, nil
+	}
+	if pool == nil {
+		stats.Failed++
+		stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的媒体时间线失败: 没有可用 X 客户端", fallbackUserName(user)))
+		return stats, nil
+	}
+	if job.ArchiveMode.IncludesTweets() {
+		part, err := m.archiveFullTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, updateDownloading, shouldYield)
+		stats.merge(part)
+		if err != nil {
+			var databaseError interface{ Code() int }
+			if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
+				return stats, err
+			}
+			if _, limited := xapi.RateLimitRetryAt(err); limited {
+				return stats, err
+			}
+			stats.Failed++
+			stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的推文时间线失败: %v", fallbackUserName(user), err))
+			return stats, nil
+		}
+		return stats, nil
+	}
+
+	opts := parserOptionsFromConfig(cfg)
+	scheduled := job.Source.Normalized() == storage.JobSourceSchedule
+	fullScan := true
+	if scheduled {
+		// 定时运行默认增量早停（与全局 IncrementalArchive 开关无关）：媒体数没增长
+		// 的用户直接跳过，不发时间线请求；每 7 天仍为该用户安排一次全量扫描，
+		// 覆盖"删一条又发一条数量不变"、补预览图等增量检测看不到的变化。
+		fullScan = mediaFullScanDue(entity, time.Now())
+		if !fullScan {
+			if user.MediaCount > 0 && entity.MediaCount.Valid && user.MediaCount <= int(entity.MediaCount.Int64) {
+				stats.SkippedUsers++
+				return stats, nil
+			}
+			opts.StopAtTweetID = entity.LastSeenTweetID
+		}
+	} else if cfg.IncrementalArchive && !job.Backfill && entity.LastSeenTweetID != "" {
+		// 手动运行开启增量归档（且非回溯任务）时使用上次成功水位线早停。
+		fullScan = false
+		opts.StopAtTweetID = entity.LastSeenTweetID
+	}
+
+	downloaded, err := m.archiveMediaTimeline(ctx, saveCtx, job, cfg, pool, user, entity, dir, opts, updateDownloading, shouldYield)
+	stats.merge(downloaded)
+	if err != nil {
+		var databaseError interface{ Code() int }
+		if isCancellation(ctx, err) || shouldAbortArchiveUsers(err) || errors.Is(err, errYieldExecution) || errors.As(err, &databaseError) || xapi.IsUnauthorized(err) {
+			return stats, err
+		}
+		// 单个用户的时间线错误（解析失败/游标异常等）不拖垮整个批次；分页游标已按
+		// 已处理页保存，下一轮从这里继续。
+		if _, limited := xapi.RateLimitRetryAt(err); limited {
+			return stats, err
+		}
+		stats.Failed++
+		stats.Issues = append(stats.Issues, fmt.Sprintf("读取 @%s 的媒体时间线失败: %v", fallbackUserName(user), err))
+		return stats, nil
+	}
+	if err := m.syncUserMediaCount(saveCtx, entity.ID, user.MediaCount); err != nil {
+		return stats, err
+	}
+	if fullScan {
+		scannedAt := time.Now().UTC()
+		if !entity.LastFullScanAt.Valid {
+			// 首次全量扫描（升级或新用户）完成后，把基准时间按 user ID 确定性地
+			// 提前 0~6 天。这样下一轮 7 天全量会自然分散到一周内，而不是所有用户
+			// 在同一天集中触发。
+			scannedAt = scannedAt.Add(-mediaFullScanStagger(user.ID))
+		}
+		if err := m.store.UpdateUserEntityLastFullScan(saveCtx, entity.ID, scannedAt); err != nil {
+			return stats, err
+		}
+	}
+	return stats, nil
+}
+
+// mediaFullScanInterval 是定时任务对单个用户执行一次全量媒体扫描的周期。各用户的
+// 完成时间不同，因此全量扫描自然错开，不会每周集中到同一次运行。
+const mediaFullScanInterval = 7 * 24 * time.Hour
+
+// mediaFullScanStaggerWindow 限制首次全量基准最多提前 6 天，给下一轮至少留 1 天，
+// 避免刚扫完立刻又到期。
+const mediaFullScanStaggerWindow = 6 * 24 * time.Hour
+
+func mediaFullScanDue(entity storage.UserEntity, now time.Time) bool {
+	if !entity.LastFullScanAt.Valid {
+		return true
+	}
+	return now.Sub(entity.LastFullScanAt.Time) >= mediaFullScanInterval
+}
+
+// mediaFullScanStagger 用 user ID 做稳定散列，保证同一用户每次重启得到相同偏移。
+func mediaFullScanStagger(userID string) time.Duration {
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte(userID))
+	return time.Duration(hash.Sum64() % uint64(mediaFullScanStaggerWindow))
+}
+
+// archiveMediaTimeline 按页抓取 UserMedia 时间线：每页媒体处理完（可重试失败已写入
+// 失败队列）才保存下一页游标；整轮成功结束后才推进 user_entities.last_seen_tweet_id。
+// 限流/分段让出最多丢掉尚未处理的那一页，恢复时从保存的页继续。
+func (m *Manager) archiveMediaTimeline(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, pool xapi.Source, user xapi.User, entity storage.UserEntity, dir string, opts parser.ParseOptions, update func(string), shouldYield func() bool) (archiveStats, error) {
+	stats := archiveStats{}
+	state, err := m.store.GetMediaSync(saveCtx, user.ID)
+	if err != nil {
+		return stats, err
+	}
+	stopID := opts.StopAtTweetID
+	if state.StopID != stopID || state.Status == "completed" {
+		// 全量/增量边界变化或上一轮已完成时，新一轮从顶部重新计数并清空待提交水位线。
+		state.Cursor = ""
+		state.StopID = stopID
+		state.LastSeenTweetID = ""
+		state.Count = 0
+	}
+	state.Status = "running"
+	state.Error = ""
+	if err := m.store.SaveMediaSync(saveCtx, state); err != nil {
+		return stats, err
+	}
+	startCursor := state.Cursor
+
+	for attempt := 0; attempt < 2; attempt++ {
+		runStats := archiveStats{}
+		var attemptDownloads time.Duration
+		pageNewest := ""
+		pagesSaved := 0
+		walkStats, walkErr := pool.WalkUserMedia(ctx, user, xapi.UserMediaTimelineOptions{
+			Cursor: state.Cursor,
+			StopID: stopID,
+			Parse:  opts,
+		}, func(page xapi.UserMediaTimelinePage) error {
+			if update != nil {
+				update(fmt.Sprintf("媒体归档 @%s：%d", fallbackUserName(user), state.Count+len(page.Tweets)))
+			}
+			downloadStarted := time.Now()
+			delta, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, user, entity, dir, page.Tweets, update)
+			attemptDownloads += time.Since(downloadStarted)
+			if err != nil {
+				return err
+			}
+			runStats.merge(delta)
+			state.Count += len(page.Tweets)
+			if len(page.Tweets) > 0 {
+				if newest := newestTweetID(page.Tweets); newerTweetID(newest, pageNewest) {
+					pageNewest = newest
+				}
+			}
+			if page.Complete {
+				// 整轮完成后游标清空；增量游标在下一轮成功结束后才前移。
+				state.Cursor = ""
+				state.Status = "completed"
+			} else {
+				state.Cursor = page.Cursor
+				state.Status = "running"
+			}
+			state.StopID = stopID
+			state.Error = ""
+			if newerTweetID(pageNewest, state.LastSeenTweetID) {
+				state.LastSeenTweetID = pageNewest
+			}
+			if err := m.store.SaveMediaSync(saveCtx, state); err != nil {
+				return err
+			}
+			pagesSaved++
+			if !page.Complete && shouldYield != nil && shouldYield() {
+				state.Status = "interrupted"
+				state.Error = errYieldExecution.Error()
+				if err := m.store.SaveMediaSync(saveCtx, state); err != nil {
+					return err
+				}
+				return errYieldExecution
+			}
+			return nil
+		})
+		if walkStats.SkippedTweets > 0 {
+			// 单条推文解析失败被 xclient 跳过（毒丸）：只记 Issue，继续翻页；最终游标
+			// 会用 walkStats.LastSeenTweetID 越过它们。
+			runStats.Issues = append(runStats.Issues, fmt.Sprintf("跳过 @%s 的 %d 条无法解析的推文", fallbackUserName(user), walkStats.SkippedTweets))
+		}
+		stats.merge(runStats)
+		m.addJobMetrics(job.ID, jobMetrics{
+			APIRequests:  walkStats.Requests,
+			Pages:        walkStats.Pages,
+			APITime:      walkStats.APITime,
+			DownloadTime: attemptDownloads,
+		})
+		if walkErr == nil {
+			if pagesSaved == 0 && state.Status != "completed" {
+				state.Cursor = ""
+				state.Status = "completed"
+				state.Error = ""
+				if err := m.store.SaveMediaSync(saveCtx, state); err != nil {
+					return stats, err
+				}
+			}
+			cursor := state.LastSeenTweetID
+			if newerTweetID(walkStats.LastSeenTweetID, cursor) {
+				cursor = walkStats.LastSeenTweetID
+			}
+			if newerTweetID(pageNewest, cursor) {
+				cursor = pageNewest
+			}
+			if err := m.advanceUserCursor(saveCtx, entity.ID, cursor); err != nil {
+				return stats, err
+			}
+			return stats, nil
+		}
+
+		// 中断/失败时不把失败页的 walkStats.LastSeenTweetID 写入待提交水位线：
+		// 只有已经通过 save(page) 落盘的成功页才允许推进 state.LastSeenTweetID，
+		// 避免失败页中的推文在后续增量扫描里被永久跳过。
+		if errors.Is(walkErr, errYieldExecution) || isCancellation(ctx, walkErr) {
+			state.Status = "interrupted"
+			state.Error = walkErr.Error()
+			_ = m.store.SaveMediaSync(saveCtx, state)
+			return stats, walkErr
+		}
+		if attempt == 0 && startCursor != "" && pagesSaved == 0 {
+			staleCursor := xapi.IsInvalidTimelineCursor(walkErr) ||
+				(xapi.IsUnauthorized(walkErr) && pool.RecheckDisabledClients(ctx))
+			if staleCursor {
+				// 保存的游标在首页即失效：清空后从第 0 页重翻。已下载的媒体会被去重跳过。
+				state.Cursor = ""
+				state.StopID = stopID
+				state.LastSeenTweetID = ""
+				state.Count = 0
+				state.Status = "running"
+				state.Error = ""
+				if saveErr := m.store.SaveMediaSync(saveCtx, state); saveErr != nil {
+					return stats, saveErr
+				}
+				startCursor = ""
+				continue
+			}
+		}
+		state.Status = "interrupted"
+		state.Error = walkErr.Error()
+		_ = m.store.SaveMediaSync(saveCtx, state)
+		return stats, walkErr
+	}
+	return stats, errors.New("媒体时间线游标连续失效")
+}
+
+// archiveTweets 下载一批时间线推文的媒体，并推进该用户的增量游标。
+//
+// 游标只要求"本轮的失败都已交给失败队列"：可重试的失败由 retryFailedTweets 补齐，
+// 永久失效的媒体再怎么重扫也拿不回来。若要求零失败，一条长期失败的推文会让游标永远
+// 停在旧位置，开了增量归档也等于每次全量扫描。只有失败未能入队时才不推进游标，
+// 让下次归档重新扫到它。
+func (m *Manager) archiveTweets(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string)) (archiveStats, error) {
+	return m.archiveTweetsWithSeen(ctx, saveCtx, job, cfg, user, entity, dir, tweets, updateDownloading, "")
+}
+
+// archiveTweetsWithSeen 与 archiveTweets 相同，但额外接收"本轮 timeline 见到的最新推文 ID"
+// （含被 xclient 跳过的解析失败推文）。游标取它与成功解析推文 ID 的较大者，保证毒丸不会
+// 让增量归档退化为全量重扫。
+func (m *Manager) archiveTweetsWithSeen(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string), seenLastID string) (archiveStats, error) {
+	stats, err := m.archiveTweetsBatch(ctx, saveCtx, job, cfg, user, entity, dir, tweets, updateDownloading)
+	if err != nil {
+		return stats, err
+	}
+	if job.ArchiveMode.IncludesTweets() || len(tweets) == 0 {
+		return stats, nil
+	}
+	// 游标取本轮见到的最新推文 ID（数值最大）。timeline 按时间倒序，但首页可能含
+	// 置顶推文（ID 较旧却排在最前），若用 tweets[0].ID 作游标，下次增量归档会在首页
+	// 对其精确命中而立即早停，漏掉比置顶更新的推文。无论开关是否开启都写入，切换
+	// 开关后游标始终可用。写入失败需上抛日志，否则增量归档会因游标缺失而全量重扫。
+	//
+	// 策略：本函数成功返回时（可重试失败已入队、不可解析媒体只记 Issue）无条件推进
+	// 游标——否则一条长期失败的推文会让"增量归档"退化为每次全量扫描。真正需要阻塞
+	// 推进的只有"失败未能入队/写入失败"，那些路径直接 return error（本轮不写游标）。
+	cursor := newestTweetID(tweets)
+	if newerTweetID(seenLastID, cursor) {
+		cursor = seenLastID
+	}
+	return stats, m.advanceUserCursor(saveCtx, entity.ID, cursor)
+}
+
+// pageMediaDownloadConcurrency 限制单页时间线内媒体 CDN 并发下载数。
+// 仅并发 twimg CDN 文件拉取，不改变单任务串行调度与结果按原顺序提交语义。
+var pageMediaDownloadConcurrency = 4
+
+// archiveTweetsBatch 处理一批时间线推文的正文/媒体，但不推进增量游标。媒体时间线
+// 按页调用它：每页的失败已写入失败队列后再保存分页游标，整轮结束后才统一前移游标。
+func (m *Manager) archiveTweetsBatch(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, user xapi.User, entity storage.UserEntity, dir string, tweets []parser.TweetData, updateDownloading func(message string)) (archiveStats, error) {
+	stats := archiveStats{Tweets: len(tweets)}
+	if len(tweets) == 0 {
+		return stats, nil
+	}
+	frozenDoc, err := m.store.FreezeJobStorage(saveCtx, job.ID)
+	if err != nil {
+		return stats, err
+	}
+
+	type mediaDownloadWork struct {
+		tweetIdx     int
+		mediaIdx     int
+		media        parser.Media
+		mediaURL     string
+		filenameHint string
+	}
+	type mediaDownloadOutcome struct {
+		result mediaDownloadResult
+		err    error
+	}
+
+	filter := effectiveFilter(cfg, job)
+	if filter != nil && !filter.IsEmpty() {
+		filtered := make([]parser.TweetData, 0, len(tweets))
+		for _, tweet := range tweets {
+			if kept, ok := filterTweetByRules(tweet, filter); ok {
+				filtered = append(filtered, kept)
+			}
+		}
+		tweets = filtered
+		stats.Tweets = len(tweets)
+		if len(tweets) == 0 {
+			return stats, nil
+		}
+	}
+	cachedAvatars := map[string]bool{}
+	for _, tweet := range tweets {
+		if tweet.Author.AvatarURL != "" && tweet.Author.ScreenName != "" && !cachedAvatars[strings.ToLower(tweet.Author.ScreenName)] {
+			cachedAvatars[strings.ToLower(tweet.Author.ScreenName)] = true
+			m.cacheAuthorAvatar(saveCtx, cfg, tweet.Author.ID, tweet.Author.ScreenName, tweet.Author.AvatarURL)
+		}
+	}
+
+	var works []mediaDownloadWork
+	workIndexByPos := make([][]int, len(tweets))
+	for tweetIdx, tweet := range tweets {
+		if ctx.Err() != nil {
+			return stats, context.Canceled
+		}
+		if err := m.store.RememberMediaContext(saveCtx, tweet); err != nil {
+			return stats, err
+		}
+		if job.ArchiveMode.IncludesTweets() {
+			status := "pending"
+			if job.ArchiveMode == storage.ArchiveTweets || len(tweet.Media) == 0 {
+				status = "not_requested"
+			}
+			if err := m.store.ArchiveTweet(saveCtx, job.ID, tweet, status); err != nil {
+				return stats, err
+			}
+			if job.ArchiveMode == storage.ArchiveTweets {
+				continue
+			}
+		} else {
+			status := "pending"
+			if len(tweet.Media) == 0 {
+				status = "not_requested"
+			}
+			if err := m.store.ArchiveTweetMediaOnly(saveCtx, job.ID, tweet, status); err != nil {
+				return stats, err
+			}
+		}
+		if len(tweet.Media) == 0 {
+			continue
+		}
+		workIndexByPos[tweetIdx] = make([]int, len(tweet.Media))
+		for mediaIndex, media := range tweet.Media {
+			mediaURL := bestMediaURL(media)
+			if mediaURL == "" {
+				workIndexByPos[tweetIdx][mediaIndex] = -1
+				continue
+			}
+			workIndexByPos[tweetIdx][mediaIndex] = len(works)
+			works = append(works, mediaDownloadWork{
+				tweetIdx:     tweetIdx,
+				mediaIdx:     mediaIndex,
+				media:        media,
+				mediaURL:     mediaURL,
+				filenameHint: tweetFilename(cfg, tweet, mediaIndex),
+			})
+		}
+	}
+
+	outcomes := make([]mediaDownloadOutcome, len(works))
+	var batchFatalErr error
+	if len(works) > 0 {
+		if updateDownloading != nil {
+			updateDownloading(fmt.Sprintf("下载 @%s 的媒体", fallbackUserName(user)))
+		}
+		workers := pageMediaDownloadConcurrency
+		if workers < 1 {
+			workers = 1
+		}
+		if len(works) == 1 || workers == 1 {
+			for i, work := range works {
+				if ctx.Err() != nil {
+					outcomes[i].err = context.Canceled
+					break
+				}
+				tweet := tweets[work.tweetIdx]
+				res, dlErr := m.downloadMediaWithContext(ctx, saveCtx, job, cfg, &frozenDoc, &tweet, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+				outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
+				if dlErr != nil {
+					var databaseError interface{ Code() int }
+					if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isDiskFatalError(dlErr) {
+						batchFatalErr = dlErr
+						break
+					}
+				}
+			}
+		} else {
+			batchCtx, cancelBatch := context.WithCancel(ctx)
+			defer cancelBatch()
+			var fatalMu sync.Mutex
+			setFatal := func(err error) {
+				fatalMu.Lock()
+				if batchFatalErr == nil {
+					batchFatalErr = err
+				}
+				fatalMu.Unlock()
+				cancelBatch()
+			}
+			workCh := make(chan int, len(works))
+			for i := range works {
+				workCh <- i
+			}
+			close(workCh)
+			var wg sync.WaitGroup
+			for w := 0; w < min(workers, len(works)); w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range workCh {
+						if batchCtx.Err() != nil {
+							outcomes[i].err = batchCtx.Err()
+							continue
+						}
+						work := works[i]
+						tweet := tweets[work.tweetIdx]
+						res, dlErr := m.downloadMediaWithContext(batchCtx, saveCtx, job, cfg, &frozenDoc, &tweet, work.mediaURL, tweet.ID, dir, work.filenameHint, work.media.Type == parser.MediaPhoto, tweet.CreatedAt, work.media.PreviewURL)
+						outcomes[i] = mediaDownloadOutcome{result: res, err: dlErr}
+						if dlErr != nil {
+							var databaseError interface{ Code() int }
+							if isCancellation(ctx, dlErr) || errors.As(dlErr, &databaseError) || isDiskFatalError(dlErr) {
+								setFatal(dlErr)
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+
+	for tweetIdx, tweet := range tweets {
+		if job.ArchiveMode == storage.ArchiveTweets {
+			continue
+		}
+		if ctx.Err() != nil {
+			return stats, context.Canceled
+		}
+		succeeded := 0
+		tweetErrors := []string{}
+		for mediaIndex, media := range tweet.Media {
+			workIdx := workIndexByPos[tweetIdx][mediaIndex]
+			if workIdx < 0 {
+				// 结构上不可解析（例如只有缩略图、没有 mp4 变体的视频）：重试同一 payload
+				// 永远不会成功，因此只记失败与 Issue，不写失败队列（否则条目会按 24h
+				// 退避被反复重试而永不清理），也不阻塞增量游标（否则该用户会永久全量
+				// 重扫）。是否重新解析取决于 xclient 未来能否给出可下载地址。
+				stats.Failed++
+				tweetErrors = append(tweetErrors, "媒体未解析到下载地址")
+				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 的媒体 %d 未解析到下载地址", tweet.ID, mediaIndex+1))
+				continue
+			}
+			out := outcomes[workIdx]
+			if out.err != nil {
+				var databaseError interface{ Code() int }
+				if isCancellation(ctx, out.err) || errors.As(out.err, &databaseError) {
+					return stats, out.err
+				}
+				// 磁盘/文件系统致命错误：继续下载只会持续失败并刷满失败记录。
+				if isDiskFatalError(out.err) {
+					return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", out.err)
+				}
+				// 同页其他并发下载触发了致命错误并取消了本页子上下文：立即返回该致命错误，
+				// 不把被连带取消的正常媒体记入失败队列。
+				if errors.Is(out.err, context.Canceled) && batchFatalErr != nil {
+					if isDiskFatalError(batchFatalErr) {
+						return stats, fmt.Errorf("磁盘写入失败，中止归档: %w", batchFatalErr)
+					}
+					return stats, batchFatalErr
+				}
+				stats.Failed++
+				tweetErrors = append(tweetErrors, out.err.Error())
+				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 下载媒体 %d 失败: %v", tweet.ID, mediaIndex+1, out.err))
+				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: works[workIdx].mediaURL, Error: out.err.Error()}); recordErr != nil {
+					return stats, recordErr
+				}
+				if shouldRetryMediaError(out.err) || isPermanentlyUnavailableMediaError(out.err) {
+					if rememberErr := m.rememberFailedTweet(saveCtx, job, entity, tweet, out.err); rememberErr != nil {
+						return stats, rememberErr
+					}
+				}
+				continue
+			}
+			if out.result.unavailable {
+				tweetErrors = append(tweetErrors, "媒体永久不可用")
+				stats.Failed++
+				stats.Issues = append(stats.Issues, fmt.Sprintf("推文 %s 的媒体 %d 永久不可用", tweet.ID, mediaIndex+1))
+			} else {
+				succeeded++
+				if out.result.skipped {
+					stats.SkippedMedia++
+				} else {
+					stats.Downloaded++
+				}
+			}
+			if err := m.store.LinkRelatedTweetMedia(saveCtx, job.ID, tweet, media); err != nil {
+				return stats, err
+			}
+		}
+		status := "completed"
+		if len(tweetErrors) > 0 {
+			status = "failed"
+			if succeeded > 0 {
+				status = "partial"
+			}
+		}
+		if len(tweet.Media) == 0 {
+			status = "not_requested"
+		}
+		if err := m.store.SetTweetMediaResult(saveCtx, job.ID, tweet.ID, status, strings.Join(tweetErrors, "; ")); err != nil {
+			return stats, err
+		}
+		if status == "completed" {
+			if err := m.store.DeleteFailedTweetsByTweetID(saveCtx, tweet.ID); err != nil {
+				return stats, err
+			}
+		}
+	}
+	return stats, nil
+}
+
+// advanceUserCursor 只前进不回退：并发/重扫场景下（例如同一用户被两个任务先后处理，
+// 或上层传入的 entity 快照较旧）不能让一次旧结果把已推进的游标写回去。
+func (m *Manager) advanceUserCursor(ctx context.Context, entityID int64, cursor string) error {
+	if cursor == "" {
+		return nil
+	}
+	current, err := m.store.GetUserEntity(ctx, entityID)
+	if err != nil {
+		return err
+	}
+	if newerTweetID(current.LastSeenTweetID, cursor) {
+		cursor = current.LastSeenTweetID
+	}
+	return m.store.UpdateUserEntityLastSeenTweet(ctx, entityID, cursor)
+}
+
+func (m *Manager) lockUser(ctx context.Context, userID string) (func(), bool, error) {
+	if userID == "" {
+		return func() {}, false, nil
+	}
+	m.userMu.Lock()
+	lk, ok := m.userLocks[userID]
+	if !ok {
+		lk = &keyLock{ch: make(chan struct{}, 1)}
+		lk.ch <- struct{}{}
+		m.userLocks[userID] = lk
+	}
+	lk.waiters++
+	m.userMu.Unlock()
+
+	// 非阻塞尝试：立即拿到说明该用户当前未被归档。
+	select {
+	case <-lk.ch:
+		return func() { m.releaseKeyLock(&m.userMu, m.userLocks, userID, lk) }, false, nil
+	default:
+	}
+	// 需要等待：该用户正在被归档（"已在运行"）。
+	select {
+	case <-lk.ch:
+		return func() { m.releaseKeyLock(&m.userMu, m.userLocks, userID, lk) }, true, nil
+	case <-ctx.Done():
+		m.abortKeyLock(&m.userMu, m.userLocks, userID, lk)
+		return nil, true, ctx.Err()
+	}
+}
+
+func (m *Manager) rememberFailedTweet(ctx context.Context, job storage.Job, entity storage.UserEntity, tweet parser.TweetData, err error) error {
+	payload, marshalErr := json.Marshal(tweet)
+	if marshalErr != nil {
+		return marshalErr
+	}
+	_, createErr := m.store.CreateFailedTweet(ctx, storage.FailedTweet{
+		JobID:    job.ID,
+		EntityID: entity.ID,
+		TweetID:  tweet.ID,
+		Payload:  string(payload),
+		Error:    err.Error(),
+	})
+	return createErr
+}
+
+type retryCheckpoint struct {
+	AfterID int64 `json:"afterId"`
+	UpperID int64 `json:"upperId"`
+	Retried int   `json:"retried"`
+}
+
+func (m *Manager) retryFailedTweets(ctx context.Context, saveCtx context.Context, job storage.Job, cfg config.AppConfig, force bool) (int, error) {
+	if !force && !cfg.AutoRetryFailed {
+		return 0, nil
+	}
+	// 全局重试队列：用 TryLock 避免多个并发任务同时重试同一批 failed tweets，
+	// 否则会因并发下载同一媒体而产生 (1) 副本。抢不到锁说明已有任务在重试，本次跳过。
+	if !m.retryMu.TryLock() {
+		return 0, nil
+	}
+	defer m.retryMu.Unlock()
+	var state retryCheckpoint
+	var items []storage.FailedTweet
+	var err error
+	if force {
+		payload, ok, loadErr := m.store.LoadJobCheckpoint(saveCtx, job.ID)
+		if loadErr != nil {
+			return 0, loadErr
+		}
+		if ok {
+			if err := json.Unmarshal(payload, &state); err != nil {
+				return 0, err
+			}
+		}
+		items, state.UpperID, err = m.store.ListFailedTweetsRetryRange(saveCtx, retryBatchLimit, state.AfterID, state.UpperID)
+	} else {
+		items, err = m.store.ListFailedTweetsForRetry(saveCtx, retryBatchLimit, false)
+	}
+	if err != nil {
+		return 0, err
+	}
+	retried := state.Retried
+	if force && len(items) == 0 {
+		delErr := m.store.DeleteJobCheckpoint(saveCtx, job.ID)
+		m.clearCheckpointTasksCache(job.ID)
+		return retried, delErr
+	}
+	saveProgress := func(afterID int64) error {
+		state.AfterID, state.Retried = afterID, retried
+		payload, err := json.Marshal(state)
+		if err != nil {
+			return err
+		}
+		return m.store.SaveJobCheckpoint(saveCtx, job.ID, payload)
+	}
+	if force {
+		if err := saveProgress(state.AfterID); err != nil {
+			return retried, err
+		}
+	}
+	sliceStart := time.Now()
+	processed := 0
+	for index := 0; ; index++ {
+		// Persist only the previous completed item; an interrupted item is replayed.
+		if force && index > 0 {
+			if err := saveProgress(items[index-1].ID); err != nil {
+				return retried, err
+			}
+		}
+		if index == len(items) {
+			if !force {
+				break
+			}
+			items, _, err = m.store.ListFailedTweetsRetryRange(saveCtx, retryBatchLimit, state.AfterID, state.UpperID)
+			if err != nil {
+				return retried, err
+			}
+			if len(items) == 0 {
+				delErr := m.store.DeleteJobCheckpoint(saveCtx, job.ID)
+				m.clearCheckpointTasksCache(job.ID)
+				return retried, delErr
+			}
+			index = 0
+		}
+		item := items[index]
+		if ctx.Err() != nil {
+			return retried, ctx.Err()
+		}
+		// 时间预算到点在条目边界让出。每条目的状态在处理结束时已写入/删除，
+		// 重新入队后继续剩余条目，"全部重试"的语义不变（只是分成多个切片）。
+		if processed > 0 && time.Since(sliceStart) >= retrySliceBudget {
+			return retried, errYieldExecution
+		}
+		processed++
+		entity, err := m.store.GetUserEntity(saveCtx, item.EntityID)
+		if err != nil {
+			if touchErr := m.store.TouchFailedTweet(saveCtx, item.ID, err.Error()); touchErr != nil {
+				return retried, touchErr
+			}
+			continue
+		}
+		var tweet parser.TweetData
+		if err := json.Unmarshal([]byte(item.Payload), &tweet); err != nil {
+			if touchErr := m.store.TouchFailedTweet(saveCtx, item.ID, err.Error()); touchErr != nil {
+				return retried, touchErr
+			}
+			continue
+		}
+		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+			hadMedia := len(tweet.Media) > 0
+			kept, ok := filterTweetByRules(tweet, filter)
+			if !ok || (hadMedia && len(kept.Media) == 0) {
+				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+					return retried, err
+				}
+				continue
+			}
+			tweet = kept
+		}
+		refreshedMedia := false
+		parseOpts := parserOptionsFromConfig(cfg)
+		if m.parser != nil && strings.TrimSpace(tweet.URL) != "" {
+			if fresh, refreshErr := m.parser.ParseTweetLinkWithClient(ctx, tweet.URL, httpx.Client(cfg.ProxyURL, 20*time.Second), parseOpts); refreshErr == nil && downloadableMediaCount(fresh) > 0 {
+				tweet.Media = mergeRefreshedMedia(tweet.Media, fresh.Media)
+				refreshedMedia = true
+			}
+		}
+		if !refreshedMedia && ctx.Err() == nil && strings.TrimSpace(tweet.ID) != "" {
+			if fresh, refreshErr := m.FetchTweetWithAuth(ctx, cfg, tweet.ID, parseOpts); refreshErr == nil && downloadableMediaCount(fresh) > 0 {
+				tweet.Media = mergeRefreshedMedia(tweet.Media, fresh.Media)
+			}
+		}
+		if ctx.Err() != nil {
+			return retried, ctx.Err()
+		}
+		if filter := cfg.ArchiveFilter; filter != nil && !filter.IsEmpty() {
+			hadMedia := len(tweet.Media) > 0
+			kept, ok := filterTweetByRules(tweet, filter)
+			if !ok || (hadMedia && len(kept.Media) == 0) {
+				if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+					return retried, err
+				}
+				continue
+			}
+			tweet = kept
+		}
+		if err := m.store.RememberMediaContext(saveCtx, tweet); err != nil {
+			return retried, err
+		}
+		target, err := filestore.New(cfg)
+		if err != nil {
+			if touchErr := m.store.TouchFailedTweet(saveCtx, item.ID, err.Error()); touchErr != nil {
+				return retried, touchErr
+			}
+			continue
+		}
+		dir := retryEntityDir(target, entity, tweet)
+		failed := false
+		downloadable := false
+		succeeded := 0
+		var mediaErrors []string
+		var lastErr error
+		for index, media := range tweet.Media {
+			mediaURL := bestMediaURL(media)
+			if mediaURL == "" {
+				// 该媒体不可解析，跳过它继续处理同一推文的其它媒体；若整条推文都没有
+				// 可下载媒体，重试永远不会成功，直接清理队列条目（见下方 downloadable）。
+				mediaErrors = append(mediaErrors, "媒体未解析到下载地址")
+				continue
+			}
+			downloadable = true
+			// 跳过已下载的媒体，避免重试时把之前已成功的部分再下一遍。
+			result, err := m.downloadMedia(ctx, saveCtx, job, cfg, mediaURL, tweet.ID, dir, tweetFilename(cfg, tweet, index), media.Type == parser.MediaPhoto, tweet.CreatedAt, media.PreviewURL)
+			if err != nil {
+				var databaseError interface{ Code() int }
+				if isCancellation(ctx, err) || errors.As(err, &databaseError) {
+					return retried, err
+				}
+				if isDiskFatalError(err) {
+					return retried, fmt.Errorf("磁盘写入失败，中止重试: %w", err)
+				}
+				mediaErrors = append(mediaErrors, err.Error())
+				if _, recordErr := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()}); recordErr != nil {
+					return retried, recordErr
+				}
+				failed, lastErr = true, err
+				break
+			}
+			if result.unavailable {
+				mediaErrors = append(mediaErrors, "媒体永久不可用")
+			} else {
+				succeeded++
+			}
+			if err := m.store.LinkRelatedTweetMedia(saveCtx, item.JobID, tweet, media); err != nil {
+				return retried, err
+			}
+		}
+		if len(tweet.Media) == 0 {
+			mediaErrors = append(mediaErrors, "媒体未解析到下载地址")
+		}
+		status := "completed"
+		if len(mediaErrors) > 0 {
+			status = "failed"
+			if succeeded > 0 {
+				status = "partial"
+			}
+		}
+		if err := m.store.SetTweetMediaResult(saveCtx, item.JobID, tweet.ID, status, strings.Join(mediaErrors, "; ")); err != nil {
+			return retried, err
+		}
+		if !downloadable {
+			// 没有任何可下载地址：写一条失败媒体记录留痕后删除队列条目，避免它按
+			// 24h 退避被永久重试（历史版本已可能留下这类条目）。
+			if _, err := m.store.CreateFailedMedia(saveCtx, storage.FailedMedia{JobID: job.ID, MediaURL: "", Error: "媒体未解析到下载地址"}); err != nil {
+				return retried, err
+			}
+			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+				return retried, err
+			}
+			continue
+		}
+		if !failed {
+			if err := m.store.DeleteFailedTweet(saveCtx, item.ID); err != nil {
+				return retried, err
+			}
+			if len(mediaErrors) == 0 {
+				retried++
+			}
+		} else if ctx.Err() == nil {
+			// 重试失败的条目续期排到队尾，避免持续失败的头部条目永远挡住后面的条目。
+			if err := m.store.TouchFailedTweet(saveCtx, item.ID, lastErr.Error()); err != nil {
+				return retried, err
+			}
+		}
+	}
+	return retried, nil
+}
+
+func parserOptionsFromConfig(cfg config.AppConfig) parser.ParseOptions {
+	return parser.ParseOptions{IncludeNestedTweets: cfg.IncludeNestedTweetMedia}
+}
+
+func shouldAbortArchiveUsers(err error) bool {
+	if isDiskFatalError(err) {
+		return true
+	}
+	// X 轮换 queryId 后，逐个用户重试只会把同一个 404 重复 N 次并刷满 Issues；
+	// 这是"需要升级程序"的配置级错误，直接中止整个任务并由 fail() 给出明确文案。
+	if errors.Is(err, xapi.ErrQueryIDStale) {
+		return true
+	}
+	return xapi.IsAllClientsRateLimited(err)
+}
+
+// queryIDStaleHint 给 ErrQueryIDStale 加上面向运维的明确提示，避免用户看到裸 404。
+func queryIDStaleHint(err error) error {
+	if !errors.Is(err, xapi.ErrQueryIDStale) {
+		return err
+	}
+	return fmt.Errorf("X 接口 queryId 可能已失效，请升级程序后重试: %w", err)
+}
+
+// shouldRetryMediaError 判断下载失败的推文是否进入失败队列等待重试。只有永久失效
+// （404/410/DMCA）不重试：X 对过期的 video.twimg.com 签名例行返回裸 403，那是瞬时
+// 状态。403 若不入队，这条推文既不会被重试，又会让增量游标永远停在旧位置。
+func shouldRetryMediaError(err error) bool {
+	// 无法确定媒体类型（未知 Content-Type 且 URL/hint 都没有允许扩展名）是永久失败：
+	// downloader 已改为直接报错而不是产出 .bin，重试同一 URL 结果不变。注意它**不**写入
+	// 全局 unavailable_media（那份黑名单用于 X 侧永久失效，误判代价更高）。
+	if errors.Is(err, downloader.ErrUnknownMediaType) {
+		return false
+	}
+	return !isPermanentlyUnavailableMediaError(err)
+}
+
+func isPermanentlyUnavailableMediaError(err error) bool {
+	var statusErr *downloader.HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	if statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusGone {
+		return true
+	}
+	return statusErr.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(statusErr.Payload), "dmca")
+}
+
+// isDiskFatalError 报告 err 是否为磁盘/文件系统致命错误（空间不足/权限/只读），
+// 继续下载只会持续失败。这类错误不写失败队列、不重试，直接中止整个归档任务。
+func isDiskFatalError(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		return true
+	}
+	// os.ErrPermission 也覆盖跨平台的权限错误。
+	return errors.Is(err, os.ErrPermission)
+}
+
+func (m *Manager) ensureUserEntity(ctx context.Context, cfg config.AppConfig, user xapi.User) (storage.UserEntity, string, error) {
+	target, err := filestore.New(cfg)
+	if err != nil {
+		return storage.UserEntity{}, "", err
+	}
+	return m.ensureUserEntityWithStore(ctx, target, user)
+}
+
+// userEntityPlan 是一个需要登记的用户实体目录：parent 为父目录绝对路径，name 为目录名，
+// kind 是该目录对应的媒体类型，primary 标记承载增量游标与统计的那一行，managed 表示
+// 目录由媒体存储规则决定（而非归档功能自建的 users 目录）。
+type userEntityPlan struct {
+	parent  string
+	name    string
+	kind    config.AssetKind
+	primary bool
+	managed bool
+	remote  bool
+}
+
+// userEntityPlans 计算归档用户需要登记与创建的目录。媒体存储启用、且目录模板只依赖
+// {kind}/{username} 时，实体目录直接与媒体落盘目录一致（默认模板即 <root>/image/<handle>
+// 与 <root>/video/<handle>），不再生成额外的 users/ 层级。模板依赖推文级变量、或存储
+// 未启用时，退回旧的 <root>/users/<显示名(handle)> 布局。
+func (m *Manager) userEntityPlans(ctx context.Context, target filestore.Store, user xapi.User) ([]userEntityPlan, error) {
+	document, err := m.store.GetStorageDocument(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.userEntityPlansWithDocument(ctx, target, document, user)
+}
+
+func (m *Manager) userEntityPlansWithDocument(_ context.Context, target filestore.Store, document config.StorageDocument, user xapi.User) ([]userEntityPlan, error) {
+	if user.ScreenName != "" && document.Enabled {
+		plans := make([]userEntityPlan, 0, len(config.AssetKinds))
+		for _, kind := range config.AssetKinds {
+			rule, ruleTarget, err := document.Rule(kind)
+			if err != nil {
+				plans = nil
+				break
+			}
+			rel, ok := filestore.TemplateUserDir(rule, kind, user.ScreenName)
+			if !ok {
+				plans = nil
+				break
+			}
+			remote := ruleTarget.Type == "s3"
+			parent := ""
+			if remote {
+				parent = path.Join("s3:"+ruleTarget.ID, path.Dir(rel))
+			} else {
+				baseRoot := strings.TrimSpace(ruleTarget.Root)
+				if baseRoot == "" || !filepath.IsAbs(baseRoot) {
+					baseRoot = target.Root()
+				}
+				parent = target.Join(baseRoot, path.Dir(rel))
+			}
+			plans = append(plans, userEntityPlan{
+				parent:  parent,
+				name:    path.Base(rel),
+				kind:    kind,
+				primary: kind == config.AssetImage,
+				managed: true,
+				remote:  remote,
+			})
+		}
+		if len(plans) > 0 {
+			// 模板不含 {kind} 时多个资源类型会渲染到同一目录，只保留一行。
+			dedup := plans[:0]
+			seen := make(map[string]bool, len(plans))
+			for _, plan := range plans {
+				key := plan.parent + "\x00" + plan.name
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				dedup = append(dedup, plan)
+			}
+			plans = dedup
+			hasPrimary := false
+			for _, plan := range plans {
+				hasPrimary = hasPrimary || plan.primary
+			}
+			if !hasPrimary {
+				plans[0].primary = true
+			}
+			return plans, nil
+		}
+	}
+	return []userEntityPlan{{
+		parent:  target.Join(target.Root(), "users"),
+		name:    userDirectoryName(user),
+		primary: true,
+	}}, nil
+}
+
+// retryEntityDir 为失败推文重试解析本地落地目录。
+// 当分类存储已关闭、实体却记录着 S3 虚拟路径（如 s3:<targetID>/...）或相对路径时，
+// 绝不能拼接出相对路径写入进程当前工作目录，而是安全回退到 target.Root()/users/<name>。
+func isVirtualRemoteParentDir(parent string) bool {
+	if parent == "" || strings.Contains(parent, "://") {
+		return true
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(parent), "/") {
+		if strings.HasPrefix(seg, "s3:") {
+			return true
+		}
+	}
+	return false
+}
+
+func retryEntityDir(target filestore.Store, entity storage.UserEntity, tweet parser.TweetData) string {
+	parent := strings.TrimSpace(entity.ParentDir)
+	name := strings.TrimSpace(entity.Name)
+	if !isVirtualRemoteParentDir(parent) && filepath.IsAbs(parent) {
+		if name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\") {
+			return target.Join(parent, name)
+		}
+		return parent
+	}
+	fallbackName := name
+	if fallbackName == "" || fallbackName == "." || fallbackName == ".." || strings.ContainsAny(fallbackName, "/\\") {
+		fallbackName = userDirectoryName(xapi.User{
+			ID:         entity.UserID,
+			ScreenName: tweet.Author.ScreenName,
+			Name:       tweet.Author.Name,
+		})
+	}
+	if fallbackName == "" {
+		return target.Root()
+	}
+	return target.Join(target.Root(), "users", fallbackName)
+}
+
+var errUserDirectoryConflict = errors.New("归档目录冲突")
+
+// ensureUserEntityWithStore 复用调用方已创建的 Store：列表归档会为每个成员依次
+// 调用，Store 的构造（filepath.Abs + 代理校验）不必重复执行。
+// 返回主实体（承载增量游标）与主目录。
+func (m *Manager) ensureUserEntityWithStore(ctx context.Context, target filestore.Store, user xapi.User) (storage.UserEntity, string, error) {
+	document, err := m.store.GetStorageDocument(ctx)
+	if err != nil {
+		return storage.UserEntity{}, "", err
+	}
+	return m.ensureUserEntityWithDocument(ctx, target, document, user)
+}
+
+func (m *Manager) ensureUserEntityWithDocument(ctx context.Context, target filestore.Store, document config.StorageDocument, user xapi.User) (storage.UserEntity, string, error) {
+	plans, err := m.userEntityPlansWithDocument(ctx, target, document, user)
+	if err != nil {
+		return storage.UserEntity{}, "", err
+	}
+	var primary storage.UserEntity
+	var primaryDir string
+	primaryRemote := false
+	for _, plan := range plans {
+		shared, err := m.store.UserEntityDirectoryShared(ctx, user.ID, plan.parent, plan.name)
+		if err != nil {
+			return storage.UserEntity{}, "", err
+		}
+		if shared {
+			return storage.UserEntity{}, "", fmt.Errorf("%w: 归档目录 %s 已属于其他账号，需先分离已有文件", errUserDirectoryConflict, target.Join(plan.parent, plan.name))
+		}
+		existing, err := m.store.LocateUserEntity(ctx, user.ID, plan.parent)
+		if err != nil {
+			return storage.UserEntity{}, "", err
+		}
+		name := plan.name
+		if existing != nil && existing.Name != "" && existing.Name != name && !plan.managed {
+			// 旧 users 布局的目录由归档功能自己创建，改名时可以整目录迁移并重写
+			// downloads.file_path。新布局的目录由存储策略管理、文件名同样记录在
+			// media_assets.key 里，直接改目录会让既有资产记录 404，因此只更新实体名，
+			// 磁盘上的旧目录留给用户自行处理。
+			shared, err := m.store.UserEntityDirectoryShared(ctx, user.ID, existing.ParentDir, existing.Name)
+			if err != nil {
+				return storage.UserEntity{}, "", err
+			}
+			if shared {
+				return storage.UserEntity{}, "", fmt.Errorf("%w: 归档目录 %s 被多个账号共用，需先分离已有文件", errUserDirectoryConflict, target.Join(existing.ParentDir, existing.Name))
+			}
+			if name, err = m.renameEntityDir(ctx, target, existing.ParentDir, existing.Name, name); err != nil {
+				return storage.UserEntity{}, "", err
+			}
+		}
+		entity, err := m.store.EnsureUserEntity(ctx, user.ID, plan.parent, name)
+		if err != nil {
+			return storage.UserEntity{}, "", err
+		}
+		dir := ""
+		if !plan.remote {
+			dir = target.Join(entity.ParentDir, entity.Name)
+			if err := target.MkdirAll(ctx, dir); err != nil {
+				return storage.UserEntity{}, "", err
+			}
+		}
+		if plan.primary {
+			primary, primaryDir, primaryRemote = entity, dir, plan.remote
+		}
+	}
+	if !primaryRemote && primaryDir != "" {
+		if err := m.refreshUserLinks(ctx, target, user.ID, primary.Name, primaryDir); err != nil {
+			return storage.UserEntity{}, "", err
+		}
+	}
+	return primary, primaryDir, nil
+}
+
+// renameEntityDir 把实体目录从 oldName 改名为 newName，并同步改写 downloads.file_path，
+// 返回之后应使用的目录名。只改目录不改记录，媒体库会整体 404，下次归档还会因找不到
+// 旧文件把全部媒体重下成 "(1)" 副本。改名失败（如新名目录已存在且非空）时沿用旧名，
+// 避免同一实体的文件分散到两个目录。
+func (m *Manager) renameEntityDir(ctx context.Context, target filestore.Store, parentDir string, oldName string, newName string) (string, error) {
+	oldPath := target.Join(parentDir, oldName)
+	newPath := target.Join(parentDir, newName)
+	if err := target.Rename(ctx, oldPath, newPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// 旧目录已经不存在：典型是上次进程在 os.Rename 成功后、DB 重写前被杀（磁盘
+			// 已是新名，DB 仍是旧名），或者用户手工改过目录名。此时必须继续做 DB 前缀
+			// 重写把记录指向新目录，否则会留下"媒体库 404 + 每次重下副本"的分裂状态。
+			// 若新目录其实也不存在，重写不会命中任何记录，同样安全。
+			log.Printf("rename %s -> %s: source missing (%v); treating rename as already applied", oldPath, newPath, err)
+			if _, rewriteErr := m.store.RewriteDownloadPathPrefix(ctx, oldPath, newPath); rewriteErr != nil {
+				return "", fmt.Errorf("rewrite paths after missing source: %w", rewriteErr)
+			}
+			return newName, nil
+		}
+		log.Printf("rename %s -> %s: %v; keep old directory name", oldPath, newPath, err)
+		return oldName, nil
+	}
+	if _, err := m.store.RewriteDownloadPathPrefix(ctx, oldPath, newPath); err != nil {
+		if rollbackErr := target.Rename(context.Background(), newPath, oldPath); rollbackErr != nil {
+			return oldName, fmt.Errorf("rewrite paths: %w; rollback directory: %v", err, rollbackErr)
+		}
+		// 回滚成功后磁盘仍是旧目录，返回旧名让调用方在错误被忽略的场景下也不会
+		// 拿空名字拼出父目录。
+		return oldName, err
+	}
+	return newName, nil
+}
+
+func (m *Manager) refreshUserLinks(ctx context.Context, target filestore.Store, userID string, name string, targetDir string) error {
+	links, err := m.store.GetUserLinkTargets(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if len(links) == 0 {
+		return nil
+	}
+	for _, link := range links {
+		if strings.HasPrefix(link.ListID, "following:") {
+			continue
+		}
+		if _, err := m.store.EnsureUserLink(ctx, userID, link.ListEntityID, name); err != nil {
+			return err
+		}
+		listDir := target.Join(link.ListParentDir, link.ListName)
+		if link.Name != "" && link.Name != name {
+			_ = removeLinkPlaceholder(target.Join(listDir, link.Name))
+		}
+		if err := syncLink(target.Join(listDir, name), targetDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) ensureListEntity(ctx context.Context, cfg config.AppConfig, group string, id string, title string) (storage.ListEntity, error) {
+	target, err := filestore.New(cfg)
+	if err != nil {
+		return storage.ListEntity{}, err
+	}
+	parent := target.Join(target.Root(), group)
+	name := safeName(title)
+	existing, err := m.store.LocateListEntity(ctx, id, parent)
+	if err != nil {
+		return storage.ListEntity{}, err
+	}
+	if existing != nil && existing.Name != "" && existing.Name != name {
+		if name, err = m.renameEntityDir(ctx, target, existing.ParentDir, existing.Name, name); err != nil {
+			return storage.ListEntity{}, err
+		}
+	}
+	entity, err := m.store.EnsureListEntity(ctx, id, parent, name)
+	if err != nil {
+		return storage.ListEntity{}, err
+	}
+	return entity, target.MkdirAll(ctx, target.Join(entity.ParentDir, entity.Name))
+}
+
+func (m *Manager) ensureUserLink(ctx context.Context, cfg config.AppConfig, listEntity storage.ListEntity, user xapi.User, targetDir string) error {
+	target, err := filestore.New(cfg)
+	if err != nil {
+		return err
+	}
+	return m.ensureUserLinkWithStore(ctx, target, listEntity, user, targetDir)
+}
+
+func (m *Manager) ensureUserLinkWithStore(ctx context.Context, target filestore.Store, listEntity storage.ListEntity, user xapi.User, targetDir string) error {
+	name := filepath.Base(filepath.Clean(targetDir))
+	if _, err := m.store.EnsureUserLink(ctx, user.ID, listEntity.ID, name); err != nil {
+		return err
+	}
+	linkPath := target.Join(listEntity.ParentDir, listEntity.Name, name)
+	return syncLink(linkPath, targetDir)
+}
+
+// syncUserMediaCount 把用户在 X 上报告的媒体数写入实体。MediaCount 为 0 时通常意味着
+// 本次 timeline 结果不可信（受保护/限流/接口降级），写 0 会覆盖掉历史值使"缺多少媒体"
+// 的估算失真，因此只在 >0 时更新。
+func (m *Manager) syncUserMediaCount(ctx context.Context, entityID int64, mediaCount int) error {
+	if mediaCount <= 0 {
+		return nil
+	}
+	return m.store.UpdateUserEntityMediaCount(ctx, entityID, mediaCount)
+}
+
+func (m *Manager) completeArchive(ctx context.Context, job storage.Job, stats archiveStats, retried int) {
+	_ = m.store.DeleteJobCheckpoint(ctx, job.ID)
+	m.clearCheckpointTasksCache(job.ID)
+	remainingFailedTweets, err := m.store.CountFailedTweetsForJob(ctx, job.ID)
+	if stats.Failed > 0 || err != nil || remainingFailedTweets > 0 {
+		job.Status = storage.JobCompletedWithErrors
+	} else {
+		job.Status = storage.JobCompleted
+	}
+	job.Progress = 1
+	job.Message = completionMessage(stats, retried)
+	job.Error = archiveIssueSummary(stats.Issues)
+	m.save(ctx, job)
+	if job.Status == storage.JobCompletedWithErrors {
+		m.emitNotification(notify.Event{
+			Type:     "job.completed_with_errors",
+			Title:    fmt.Sprintf("任务部分失败 #%d · %s", job.ID, job.Title),
+			Message:  job.Message,
+			Severity: "warning",
+			Data:     map[string]any{"jobId": job.ID, "kind": job.Kind, "status": job.Status, "error": job.Error},
+		})
+	} else {
+		m.emitNotification(notify.Event{
+			Type:     "job.completed",
+			Title:    fmt.Sprintf("任务完成 #%d · %s", job.ID, job.Title),
+			Message:  job.Message,
+			Severity: "success",
+			Data:     map[string]any{"jobId": job.ID, "kind": job.Kind, "status": job.Status},
+		})
+	}
+}
+
+func (m *Manager) fail(ctx context.Context, job storage.Job, mediaURL string, err error) {
+	// 账号池全部限流不是任务失败：把任务放回队列并设置冷却时间，立即释放执行槽。
+	// 限额恢复后同一任务会从已提交的进度/检查点继续。
+	if retryAt, ok := xapi.RateLimitRetryAt(err); ok {
+		pacing := xapi.IsPacingRateLimit(err)
+		if pacing || !m.rateLimitDeferExceeded(job, retryAt) {
+			if m.requeueForRateLimit(ctx, job, retryAt, pacing) {
+				if !pacing {
+					m.emitNotification(notify.Event{
+						Type:     "account.rate_limited",
+						Title:    fmt.Sprintf("账号池限流冷却 #%d", job.ID),
+						Message:  fmt.Sprintf("任务「%s」已延后至 %s 重试", job.Title, retryAt.UTC().Format(time.RFC3339)),
+						Severity: "warning",
+						Data:     map[string]any{"jobId": job.ID, "retryAt": retryAt.UTC().Format(time.RFC3339)},
+					})
+				}
+				return
+			}
+		} else {
+			err = fmt.Errorf("限流累计推迟超过 %s，任务不再重试: %w", maxRateLimitDefer, err)
+		}
+	}
+	err = queryIDStaleHint(err)
+	_ = m.store.DeleteJobCheckpoint(ctx, job.ID)
+	m.clearCheckpointTasksCache(job.ID)
+	if mediaURL != "" {
+		_, _ = m.store.CreateFailedMedia(ctx, storage.FailedMedia{JobID: job.ID, MediaURL: mediaURL, Error: err.Error()})
+	}
+	job.Status = storage.JobFailed
+	job.Progress = 1
+	job.Message = failureMessage(job, err)
+	job.Error = enhanceErrorContext(job, mediaURL, err)
+	m.save(ctx, job)
+	m.emitNotification(notify.Event{
+		Type:     "job.failed",
+		Title:    fmt.Sprintf("任务失败 #%d · %s", job.ID, job.Title),
+		Message:  job.Error,
+		Severity: "error",
+		Data:     map[string]any{"jobId": job.ID, "kind": job.Kind, "error": job.Error},
+	})
+}
+
+// failureMessage 根据任务类型和错误类型生成用户友好的失败消息
+func failureMessage(job storage.Job, err error) string {
+	if err == nil {
+		return "任务失败"
+	}
+
+	// 根据任务类型提供更具体的消息
+	switch job.Kind {
+	case storage.JobKindTweetLink:
+		if job.ArchiveMode == storage.ArchiveMedia {
+			return "推文媒体下载失败"
+		}
+		return "推文归档失败"
+	case storage.JobKindMediaURL:
+		return "媒体下载失败"
+	case storage.JobKindUser:
+		return "用户归档失败"
+	case storage.JobKindList:
+		return "列表归档失败"
+	case storage.JobKindBookmarks:
+		return "书签归档失败"
+	case storage.JobKindLikes:
+		return "点赞归档失败"
+	case storage.JobKindThread:
+		return "长串归档失败"
+	case storage.JobKindSearch:
+		return "搜索归档失败"
+	case storage.JobKindFollowing:
+		return "关注归档失败"
+	case storage.JobKindFailedRetry:
+		return "失败重试任务失败"
+	case storage.JobKindAssetMigration:
+		return "归档迁移失败"
+	default:
+		return "任务失败"
+	}
+}
+
+// enhanceErrorContext 为错误信息添加上下文，使其更易于排查
+func enhanceErrorContext(job storage.Job, mediaURL string, err error) string {
+	if err == nil {
+		return ""
+	}
+
+	errMsg := err.Error()
+	var contextParts []string
+
+	// 添加媒体 URL 上下文（如果有）；用户/列表任务则显示输入目标，
+	// 否则多条任务同时失败时无法判断是哪一条出的问题。
+	if mediaURL != "" {
+		// 只显示简短的 URL 标识，避免超长 URL 破坏界面
+		displayURL := mediaURL
+		if len(mediaURL) > 100 {
+			displayURL = mediaURL[:97] + "..."
+		}
+		contextParts = append(contextParts, fmt.Sprintf("媒体URL: %s", displayURL))
+	} else if job.Input != "" && job.Kind != storage.JobKindTweetLink && job.Kind != storage.JobKindMediaURL && !strings.Contains(errMsg, job.Input) {
+		contextParts = append(contextParts, fmt.Sprintf("目标: %s", job.Input))
+	}
+
+	// 添加常见错误的用户友好提示。底层错误已经带了可操作建议（含"提示:"）时
+	// 不再重复追加，避免同一条建议出现两次。
+	if !strings.Contains(errMsg, "提示:") {
+		if strings.Contains(errMsg, "用户不可用") || strings.Contains(errMsg, "UserUnavailable") {
+			contextParts = append(contextParts, "提示: 账号可能已冻结/注销/受限；若多个不同账号都报此错误，多半是 X Cookie 已失效，请在「设置 → X 账号池」检测并重新导入 Cookie")
+		} else if strings.Contains(strings.ToLower(errMsg), "timeout") || strings.Contains(errMsg, "超时") {
+			contextParts = append(contextParts, "提示: 网络超时，请检查网络连接或代理设置")
+		} else if strings.Contains(errMsg, "403") || strings.Contains(strings.ToLower(errMsg), "forbidden") {
+			contextParts = append(contextParts, "提示: 访问被拒绝，可能需要刷新 X 账号凭据")
+		} else if strings.Contains(errMsg, "404") || strings.Contains(strings.ToLower(errMsg), "not found") {
+			contextParts = append(contextParts, "提示: 资源不存在，可能已被删除")
+		} else if strings.Contains(errMsg, "401") || strings.Contains(strings.ToLower(errMsg), "unauthorized") {
+			contextParts = append(contextParts, "提示: 认证失败，请在「设置 → X 账号池」检测账号，必要时重新导入 Cookie")
+		} else if strings.Contains(strings.ToLower(errMsg), "proxy") || strings.Contains(errMsg, "代理") {
+			contextParts = append(contextParts, "提示: 代理连接问题，请检查代理设置")
+		} else if strings.Contains(strings.ToLower(errMsg), "no space") || strings.Contains(errMsg, "ENOSPC") {
+			contextParts = append(contextParts, "提示: 磁盘空间不足")
+		} else if strings.Contains(strings.ToLower(errMsg), "permission") || strings.Contains(errMsg, "EACCES") {
+			contextParts = append(contextParts, "提示: 权限不足，请检查下载目录权限")
+		}
+	}
+
+	if len(contextParts) > 0 {
+		// 单行拼接：任务中心按换行拆分错误做聚合，多行上下文会被当成多条
+		// 独立失败，用户看到的是"部分失败 (N 项)"而不是一次失败的原因。
+		return fmt.Sprintf("%s；%s", errMsg, strings.Join(contextParts, "；"))
+	}
+
+	return errMsg
+}
+
+// rateLimitDeferExceeded 判断本次限流等待是否会让任务累计推迟超过上限。
+func (m *Manager) rateLimitDeferExceeded(job storage.Job, retryAt time.Time) bool {
+	wait := time.Until(retryAt)
+	if wait < time.Second {
+		wait = time.Second
+	}
+	return time.Duration(job.DeferredSeconds)*time.Second+wait > maxRateLimitDefer
+}
+
+// requeueForRateLimit 把限流任务置为 pending 并推迟到 retryAt。返回 true 表示已经
+// 处理（包括任务在此期间被用户取消/进入终态，无需再写失败态）。pacing 表示这只是
+// 配额内的匀速等待：不计入 deferred_seconds，否则正常分页会耗尽限流推迟上限。
+func (m *Manager) requeueForRateLimit(ctx context.Context, job storage.Job, retryAt time.Time, pacing bool) bool {
+	wait := time.Until(retryAt)
+	if wait < time.Second {
+		wait = time.Second
+	}
+	retryAt = time.Now().Add(wait)
+	var updated *storage.Job
+	var err error
+	if pacing {
+		message := fmt.Sprintf("接口配额匀速等待，约 %s 后继续", wait.Round(time.Second))
+		updated, err = m.store.RequeueJobAt(ctx, job.ID, retryAt, message)
+	} else {
+		message := fmt.Sprintf("账号池限流，累计推迟约 %s，约 %s 后继续",
+			(time.Duration(job.DeferredSeconds)*time.Second + wait).Round(time.Second), wait.Round(time.Second))
+		updated, err = m.store.RequeueJobAtWithDefer(ctx, job.ID, retryAt, message, wait)
+	}
+	if err != nil {
+		log.Printf("requeue rate-limited job %d: %v", job.ID, err)
+		return false
+	}
+	if updated == nil {
+		// 已被取消或进入终态：不要把它改写成 failed。
+		return true
+	}
+	m.addJobMetrics(job.ID, jobMetrics{RateLimitYields: 1})
+	m.publishJob(ctx, "job.updated", *updated)
+	return true
+}
+
+func (m *Manager) save(ctx context.Context, job storage.Job) {
+	terminal := storage.IsTerminalJobStatus(job.Status)
+	// 终态写入必须落库：一旦失败，该任务会永久卡在中间状态（重启才能恢复）。
+	// 短退避重试最多 3 次；非终态写入仍只尝试一次（下次进度更新会自然重试）。
+	maxAttempts := 1
+	if terminal {
+		maxAttempts = 3
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+		}
+		updated, err := m.store.UpdateJobAndGet(ctx, job)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if updated != nil {
+			m.publishJob(ctx, "job.updated", *updated)
+			if terminal {
+				m.logJobMetrics(*updated)
+			}
+		} else if terminal {
+			m.logJobMetrics(job)
+		}
+		return
+	}
+	log.Printf("save job %d (terminal=%v, attempts=%d): %v", job.ID, terminal, maxAttempts, lastErr)
+}
+
+func (m *Manager) cancel(ctx context.Context, job storage.Job) {
+	_ = m.store.DeleteJobCheckpoint(ctx, job.ID)
+	m.clearCheckpointTasksCache(job.ID)
+	job.Status = storage.JobCanceled
+	job.Progress = 1
+	job.Message = "已取消"
+	job.Error = ""
+	m.save(ctx, job)
+}
+
+// handleInterrupt 收尾被取消或因关停中断的任务。仅当 DB 状态为 canceled（用户主动取消）
+// 时持久化 canceled；进程关停（ctx 取消但 DB 未取消）时保留 Downloading/Resolving 中间
+// 状态，由 RequeueInterruptedJobs 在下次启动恢复——避免优雅关停的任务被标记为已取消而
+// 不再重排（反而比硬杀更不可恢复）。
+func (m *Manager) handleInterrupt(ctx context.Context, saveCtx context.Context, job storage.Job) {
+	current, err := m.store.GetJob(saveCtx, job.ID)
+	if err == nil && current.Status == storage.JobCanceled {
+		m.cancel(saveCtx, job)
+	}
+}
+
+func (m *Manager) jobCanceled(ctx context.Context, saveCtx context.Context, id int64) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	job, err := m.store.GetJob(saveCtx, id)
+	return err == nil && job.Status == storage.JobCanceled
+}
+
+// isCancellation 只以任务自身 ctx 为准判断是否被取消或关停。不能看 err：net/http 的
+// Client.Timeout / ResponseHeaderTimeout 错误同样满足 errors.Is(err,
+// context.DeadlineExceeded)，把网络超时当成取消会走 handleInterrupt，而任务并未被
+// 取消，于是什么都不写，任务永久停在 downloading/resolving。
+func isCancellation(ctx context.Context, _ error) bool {
+	return ctx.Err() != nil
+}
+
+var (
+	tweetShortLinkPattern = regexp.MustCompile(`(?i)\bhttps?://t\.co/[A-Za-z0-9_-]+`)
+	filenameSpacePattern  = regexp.MustCompile(`\s+`)
+)
+
+func tweetFilename(cfg config.AppConfig, tweet parser.TweetData, index int) string {
+	text := cleanTweetFilenameText(tweet.Text)
+	base := text
+	switch cfg.FileNamingMode {
+	case config.FileNamingUserTweet:
+		base = strings.Join(nonEmptyStrings(tweet.Author.ScreenName, tweet.Author.ID, text), "-")
+	default:
+		if base == "" {
+			base = tweet.ID
+		}
+	}
+	if base == "" {
+		base = tweet.ID
+	}
+	if len(tweet.Media) > 1 {
+		base = fmt.Sprintf("%s-%02d", base, index+1)
+	}
+	return base
+}
+
+func cleanTweetFilenameText(text string) string {
+	text = tweetShortLinkPattern.ReplaceAllString(text, " ")
+	text = filenameSpacePattern.ReplaceAllString(text, " ")
+	return strings.TrimSpace(text)
+}
+
+func nonEmptyStrings(values ...string) []string {
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			parts = append(parts, value)
+		}
+	}
+	return parts
+}
+
+// downloadableMediaCount 统计推文中有可下载地址的媒体数量。
+func downloadableMediaCount(tweet parser.TweetData) int {
+	count := 0
+	for _, media := range tweet.Media {
+		if bestMediaURL(media) != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func bestMediaURL(media parser.Media) string {
+	raw := parser.MediaDownloadURL(media)
+	if raw == "" {
+		return ""
+	}
+	return downloader.NormalizeMediaURL(raw)
+}
+
+// newestTweetID 返回 tweets 中数值最大的推文 ID，作为增量归档的早停游标。timeline 按
+// 时间倒序，但首页可能含置顶推文（ID 较旧却排在最前），直接取 tweets[0] 会让下次增量
+// 归档在首页对该置顶推文精确命中而立即早停，漏掉比它更新的推文。调用方保证 tweets 非空。
+func newestTweetID(tweets []parser.TweetData) string {
+	newest := tweets[0].ID
+	for _, t := range tweets[1:] {
+		if newerTweetID(t.ID, newest) {
+			newest = t.ID
+		}
+	}
+	return newest
+}
+
+func newerTweetID(candidate, current string) bool {
+	value, err := strconv.ParseUint(candidate, 10, 64)
+	if err != nil {
+		return false
+	}
+	previous, _ := strconv.ParseUint(current, 10, 64)
+	return value > previous
+}
+
+func isPhotoURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host != "twimg.com" && !strings.HasSuffix(host, ".twimg.com") {
+		return false
+	}
+	if host == "video.twimg.com" || strings.HasSuffix(host, ".video.twimg.com") {
+		return false
+	}
+	switch strings.ToLower(path.Ext(parsed.Path)) {
+	case ".mp4", ".mov", ".m4v", ".webm", ".ogv", ".mkv", ".avi", ".m3u8":
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(parsed.Query().Get("format"))) {
+	case "mp4", "mov", "m4v", "webm", "ogv", "mkv", "avi", "m3u8":
+		return false
+	}
+	return true
+}
+
+func storageUser(user xapi.User) storage.User {
+	return storage.User{
+		ID:           user.ID,
+		ScreenName:   user.ScreenName,
+		Name:         user.Name,
+		AvatarURL:    user.AvatarURL,
+		Protected:    user.Protected,
+		FriendsCount: user.FriendsCount,
+		MediaCount:   user.MediaCount,
+	}
+}
+
+func fallbackUserName(user xapi.User) string {
+	if user.ScreenName != "" {
+		return user.ScreenName
+	}
+	if user.Name != "" {
+		return user.Name
+	}
+	return user.ID
+}
+
+func completionMessage(stats archiveStats, retried int) string {
+	parts := []string{
+		fmt.Sprintf("用户 %d", stats.Users),
+		fmt.Sprintf("推文 %d", stats.Tweets),
+		fmt.Sprintf("下载 %d", stats.Downloaded),
+	}
+	if total := stats.skipped(); total > 0 {
+		parts = append(parts, fmt.Sprintf("跳过 %d", total))
+	}
+	if stats.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("失败 %d", stats.Failed))
+	}
+	if retried > 0 {
+		parts = append(parts, fmt.Sprintf("重试成功 %d", retried))
+	}
+	return "归档完成：" + strings.Join(parts, "，")
+}
+
+func isUsernameChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// archiveIssueSummary 把 Issue 列表聚合成人可读的中文多行文案，直接写入 Job.Error。
+//
+// 输出形状是前端契约（apps/web/src/lib/jobErrors.ts 的 parseAggregatedErrors 已对齐）：
+//   - "action: reason (共 N 次)"
+//   - "action: reason (共 N 个账号: @a、@b)"
+//   - "另有 N 种其他异常"
+//
+// 刻意不在末尾追加结构化 JSON 段：前端当前会把无法识别的行当成一条单条错误，追加
+// "---\n{json}" 会凭空多出一条错误条目。若将来需要结构化字段，必须先与前端约定剥离规则。
+func archiveIssueSummary(issues []string) string {
+	if len(issues) == 0 {
+		return ""
+	}
+	if len(issues) == 1 {
+		return issues[0]
+	}
+
+	type issueGroup struct {
+		action  string
+		reason  string
+		targets []string
+		count   int
+	}
+
+	var groups []issueGroup
+	groupIndex := make(map[string]int)
+
+	for _, issue := range issues {
+		issue = strings.TrimSpace(issue)
+		if issue == "" {
+			continue
+		}
+
+		var action string
+		var target string
+		reason := issue
+
+		idx := strings.Index(issue, ": ")
+		if idx != -1 {
+			prefix := strings.TrimSpace(issue[:idx])
+			reason = strings.TrimSpace(issue[idx+2:])
+
+			if atIdx := strings.Index(prefix, "@"); atIdx != -1 {
+				end := atIdx + 1
+				for end < len(prefix) && isUsernameChar(prefix[end]) {
+					end++
+				}
+				target = prefix[atIdx:end]
+				before := strings.TrimSpace(prefix[:atIdx])
+				after := strings.TrimSpace(prefix[end:])
+				after = strings.TrimPrefix(after, "的")
+				after = strings.TrimSpace(after)
+				action = strings.TrimSpace(before + after)
+			} else {
+				action = prefix
+			}
+		}
+
+		key := action + "::: " + reason
+		if pos, ok := groupIndex[key]; ok {
+			groups[pos].count++
+			if target != "" {
+				groups[pos].targets = append(groups[pos].targets, target)
+			}
+		} else {
+			groupIndex[key] = len(groups)
+			var targets []string
+			if target != "" {
+				targets = append(targets, target)
+			}
+			groups = append(groups, issueGroup{
+				action:  action,
+				reason:  reason,
+				targets: targets,
+				count:   1,
+			})
+		}
+	}
+
+	if len(groups) == 0 {
+		return ""
+	}
+
+	const maxVisibleGroups = 5
+	limit := min(len(groups), maxVisibleGroups)
+	var lines []string
+
+	for i := 0; i < limit; i++ {
+		g := groups[i]
+		if g.count == 1 {
+			if len(g.targets) == 1 && g.action != "" {
+				lines = append(lines, fmt.Sprintf("%s (%s): %s", g.action, g.targets[0], g.reason))
+			} else if g.action != "" {
+				lines = append(lines, fmt.Sprintf("%s: %s", g.action, g.reason))
+			} else {
+				lines = append(lines, g.reason)
+			}
+		} else {
+			if len(g.targets) > 0 {
+				targetList := strings.Join(g.targets, "、")
+				if g.action != "" {
+					lines = append(lines, fmt.Sprintf("%s: %s (共 %d 个账号: %s)", g.action, g.reason, g.count, targetList))
+				} else {
+					lines = append(lines, fmt.Sprintf("%s (共 %d 个账号: %s)", g.reason, g.count, targetList))
+				}
+			} else {
+				if g.action != "" {
+					lines = append(lines, fmt.Sprintf("%s: %s (共 %d 次)", g.action, g.reason, g.count))
+				} else {
+					lines = append(lines, fmt.Sprintf("%s (共 %d 次)", g.reason, g.count))
+				}
+			}
+		}
+	}
+
+	if len(groups) > limit {
+		lines = append(lines, fmt.Sprintf("另有 %d 种其他异常", len(groups)-limit))
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+var unsupportedPathChars = regexp.MustCompile(`[/\\:*?"<>\|]`)
+
+func userDirectoryName(user xapi.User) string {
+	name := safeName(user.Title())
+	if user.Name == "" || user.ScreenName == "" {
+		return name
+	}
+	suffix := "(" + safeName(user.ScreenName) + ")"
+	if strings.HasSuffix(name, suffix) {
+		return name
+	}
+	// 截断显示名时保留账号后缀，防止长显示名相同的账号共用目录或列表链接。
+	const maxBytes = 180
+	var prefix strings.Builder
+	for _, ch := range name {
+		if prefix.Len()+utf8.RuneLen(ch)+len(suffix) > maxBytes {
+			break
+		}
+		prefix.WriteRune(ch)
+	}
+	return sanitizePathSegment(strings.TrimSpace(prefix.String()) + suffix)
+}
+
+func safeName(name string) string {
+	name = strings.TrimSpace(name)
+	name = unsupportedPathChars.ReplaceAllString(name, "")
+	name = strings.ReplaceAll(name, "\r", " ")
+	name = strings.ReplaceAll(name, "\n", " ")
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.Join(strings.Fields(name), " ")
+	if name == "" {
+		name = "unknown"
+	}
+	const maxBytes = 180
+	var builder strings.Builder
+	for _, ch := range name {
+		if builder.Len()+utf8.RuneLen(ch) > maxBytes {
+			break
+		}
+		builder.WriteRune(ch)
+	}
+	// 截断之后才做点号与保留名收敛：截断本身可能产出 ".." 或以点结尾的新名字。
+	return sanitizePathSegment(strings.TrimSpace(builder.String()))
+}
+
+// sanitizePathSegment 收敛单个路径段中会改变路径语义的形态。调用方会把返回值
+// 直接 Join 到下载根下，因此这里必须保证结果不会被解释成路径跳转。
+func sanitizePathSegment(name string) string {
+	// 纯点号段（"." / ".." / "..."）会被 filepath.Join 当作路径跳转：显示名为 ".."
+	// 的账号会把媒体写进下载根而不是自己的目录，破坏按用户隔离。
+	if strings.Trim(name, ".") == "" {
+		return "unknown"
+	}
+	// Windows 会静默丢弃结尾的点与空格，导致落盘名与库内记录不一致。
+	name = strings.TrimRight(name, ". ")
+	if strings.Trim(name, ".") == "" {
+		return "unknown"
+	}
+	// Windows 保留设备名：以这些名字建目录会失败。
+	base := name
+	if dot := strings.IndexByte(base, '.'); dot > 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return "_" + name
+	}
+	return name
+}
+
+func syncLink(linkPath string, target string) error {
+	targetAbs, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	// 与媒体目录的 0700/0600 加固一致：列表目录与 sidecar 会暴露私密列表名和成员。
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o700); err != nil {
+		return err
+	}
+	if current, err := os.Readlink(linkPath); err == nil && current == targetAbs {
+		if sidecarErr := os.Remove(linkPath + ".link"); sidecarErr != nil && !os.IsNotExist(sidecarErr) {
+			return sidecarErr
+		}
+		return nil
+	}
+	if err := removeLinkPlaceholder(linkPath); err != nil {
+		return err
+	}
+	linkErr := os.Symlink(targetAbs, linkPath)
+	if os.IsExist(linkErr) {
+		current, err := os.Readlink(linkPath)
+		if err != nil || current != targetAbs {
+			return linkErr
+		}
+		linkErr = nil
+	}
+	if linkErr == nil {
+		if sidecarErr := os.Remove(linkPath + ".link"); sidecarErr != nil && !os.IsNotExist(sidecarErr) {
+			return sidecarErr
+		}
+		return nil
+	}
+	return os.WriteFile(linkPath+".link", []byte(targetAbs+"\n"), 0o600)
+}
+
+func removeLinkPlaceholder(linkPath string) error {
+	info, err := os.Lstat(linkPath)
+	if os.IsNotExist(err) {
+		err := os.Remove(linkPath + ".link")
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(linkPath)
+	}
+	return &os.PathError{Op: "symlink", Path: linkPath, Err: os.ErrExist}
+}

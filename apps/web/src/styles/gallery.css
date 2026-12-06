@@ -1,0 +1,305 @@
+/* =========================================================
+   媒体库：工具栏、卡片网格、范围选择、预览与下载
+   只保留布局；颜色、字体、边框等视觉样式交给 Semi 原生。
+   ========================================================= */
+
+.gallery-grid {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
+  gap: 14px;
+}
+
+.gallery-grid.gallery-density-standard {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 224px), 1fr));
+}
+
+.gallery-grid.gallery-density-compact {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 176px), 1fr));
+  gap: 12px;
+}
+
+.gallery-entry {
+  position: relative;
+  min-width: 0;
+}
+
+.gallery-entry-selected .gallery-card {
+  box-shadow: 0 0 0 2px var(--semi-color-primary);
+}
+
+.gallery-entry > .gallery-entry-checkbox {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 25;
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  margin: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: var(--semi-border-radius-small);
+  background: var(--surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+@media (hover: hover) {
+  .gallery-grid:not(.gallery-selecting) .gallery-entry:not(.gallery-entry-selected) > .gallery-entry-checkbox {
+    opacity: 0;
+  }
+
+  .gallery-grid:not(.gallery-selecting) .gallery-entry:hover > .gallery-entry-checkbox,
+  .gallery-grid:not(.gallery-selecting) .gallery-entry:focus-within > .gallery-entry-checkbox {
+    opacity: 1;
+  }
+}
+
+.gallery-result-bar,
+.gallery-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.gallery-result-bar {
+  padding: 6px 0;
+  border-radius: var(--semi-border-radius-medium);
+  transition: background-color 0.15s ease, border-color 0.15s ease, padding 0.15s ease;
+}
+
+.gallery-result-bar-active {
+  padding: 8px 12px;
+  border: 1px solid var(--semi-color-primary-light-active, var(--line));
+  background: var(--semi-color-primary-light-default);
+}
+
+.gallery-batch-actions {
+  margin-left: auto;
+}
+
+.gallery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gallery-list .gallery-entry {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.gallery-list .gallery-entry > .gallery-entry-checkbox {
+  position: static;
+  flex-shrink: 0;
+  background: transparent;
+  box-shadow: none;
+  opacity: 1;
+}
+
+.gallery-list .gallery-card {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  align-items: center;
+  contain-intrinsic-block-size: auto 96px;
+}
+
+.gallery-list .semi-card-body {
+  min-width: 0;
+}
+
+.gallery-list .gallery-card-cover {
+  aspect-ratio: 4 / 3;
+}
+
+.gallery-list .gallery-card-cover > span {
+  top: auto;
+  right: 4px;
+  bottom: 4px;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gallery-list .gallery-card .semi-card-body > div > div:first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.gallery-preview-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.gallery-preview-details a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gallery-preview-details code {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+  color: var(--fg-subtle);
+}
+
+.gallery-preview-frame button:disabled {
+  cursor: default;
+  opacity: 0.3;
+}
+
+@media (max-width: 767.98px) {
+  .gallery-grid.gallery-density-standard,
+  .gallery-grid.gallery-density-compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .gallery-list .gallery-card {
+    grid-template-columns: 92px minmax(0, 1fr);
+  }
+}
+
+.gallery-card {
+  overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 280px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gallery-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gallery-list .gallery-card-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 148px minmax(320px, 1.1fr);
+  align-items: center;
+  gap: 16px;
+}
+
+.gallery-list .gallery-card-meta {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0;
+}
+
+.gallery-list .gallery-card-meta > a {
+  flex-shrink: 0;
+}
+
+.gallery-list .gallery-card-meta time {
+  text-align: left;
+}
+
+.gallery-list .gallery-card-actions {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1099.98px) {
+  .gallery-list .gallery-card-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .gallery-list .gallery-card-meta {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 4px 12px;
+  }
+
+  .gallery-list .gallery-card-actions {
+    margin-left: auto;
+  }
+}
+
+.gallery-card-cover {
+  aspect-ratio: 4 / 3;
+}
+
+.gallery-card-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
+  gap: 6px;
+  padding-top: 4px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.gallery-card-meta a {
+  color: var(--semi-color-link);
+}
+
+.gallery-card-meta a:hover {
+  text-decoration: underline;
+}
+
+.gallery-card-meta time {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.gallery-card-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.gallery-range-panel {
+  width: min(340px, calc(100vw - 48px));
+}
+
+.gallery-range-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.gallery-range-inputs .semi-input-wrapper,
+.gallery-range-inputs .semi-input-number {
+  width: 100%;
+  min-width: 0;
+}
+
+.gallery-range-inputs input {
+  min-width: 0;
+}
+
+.gallery-preview-frame {
+  height: min(64dvh, 640px);
+  flex: none;
+}
+
+.gallery-preview-frame-zoomed {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.gallery-preview-frame-zoomed img {
+  height: auto;
+  width: auto;
+  max-width: none;
+  margin: auto;
+}

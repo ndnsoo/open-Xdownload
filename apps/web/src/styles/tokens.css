@@ -1,0 +1,54 @@
+/* 业务工具类沿用 Semi 官方变量，不再定义独立主题。 */
+@theme inline {
+  --color-brand-50: var(--semi-color-primary-light-default);
+  --color-brand-400: var(--semi-color-primary);
+  --color-brand-500: var(--semi-color-primary);
+  --color-brand-600: var(--semi-color-primary);
+  --color-brand-700: var(--semi-color-primary-hover);
+  --color-brand-contrast: var(--semi-color-white);
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-surface-hover: var(--surface-hover);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-body: var(--fg-body);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-success: var(--semi-color-success);
+  --color-success-soft: var(--semi-color-success-light-default);
+  --color-success-strong: var(--semi-color-success);
+  --color-warning: var(--semi-color-warning);
+  --color-warning-soft: var(--semi-color-warning-light-default);
+  --color-warning-strong: var(--semi-color-warning);
+  --color-danger: var(--semi-color-danger);
+  --color-danger-soft: var(--semi-color-danger-light-default);
+  --color-danger-strong: var(--semi-color-danger);
+  --color-info: var(--semi-color-info);
+  --color-info-soft: var(--semi-color-info-light-default);
+  --color-info-strong: var(--semi-color-info);
+  --color-media-bg: var(--semi-color-black);
+  --color-media-fg: var(--semi-color-white);
+  --radius-sm: var(--semi-border-radius-small);
+  --radius-control: var(--semi-border-radius-small);
+  --radius-card: var(--semi-border-radius-medium);
+  --radius-pill: var(--semi-border-radius-full);
+}
+
+body {
+  --canvas: var(--semi-color-bg-0);
+  --surface: var(--semi-color-bg-1);
+  --surface-muted: var(--semi-color-fill-0);
+  --surface-hover: var(--semi-color-fill-1);
+  --line: var(--semi-color-border);
+  --line-strong: var(--semi-color-border);
+  --fg: var(--semi-color-text-0);
+  --fg-body: var(--semi-color-text-1);
+  --fg-muted: var(--semi-color-text-2);
+  --fg-subtle: var(--semi-color-text-2);
+  --accent-active: var(--semi-color-primary-active);
+  --z-sticky: 10;
+  --z-mobile-nav: 20;
+  --z-loading: 1200;
+}

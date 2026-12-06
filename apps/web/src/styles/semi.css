@@ -1,0 +1,99 @@
+/* 只补充业务布局和视口约束，组件外观使用 Semi 默认样式。 */
+.semi-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.semi-field .semi-select,
+.semi-field .semi-input-number {
+  width: 100%;
+}
+
+/* Semi 只给自家图标组件加 prefix-icon 间距；lucide 的 SVG 前缀会贴着输入文字，这里补上同样的 8px。 */
+.semi-input-prefix:has(> svg:only-child),
+.semi-input-suffix:has(> svg:only-child) {
+  color: var(--semi-color-text-2);
+  margin: 0 8px;
+}
+
+.semi-pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 0;
+}
+
+body .semi-modal-wrap {
+  display: flex;
+  align-items: center;
+  padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
+}
+
+.semi-modal-wrap .semi-modal {
+  max-width: 100%;
+  flex-shrink: 0;
+  margin: 0 auto;
+}
+
+.semi-modal-content {
+  max-height: calc(
+    100dvh - max(12px, env(safe-area-inset-top)) - max(12px, env(safe-area-inset-bottom))
+  );
+  display: flex;
+  flex-direction: column;
+}
+
+.semi-modal-header,
+.semi-modal-footer {
+  flex-shrink: 0;
+}
+
+.semi-modal-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.semi-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.semi-sidesheet-body:has(.app-sidebar) {
+  padding: 0;
+}
+
+.semi-description-grid > table {
+  width: 100%;
+}
+
+.semi-description-grid.semi-descriptions-double tbody {
+  display: grid;
+  grid-template-columns: var(--description-grid-columns, repeat(3, minmax(0, 1fr)));
+  gap: 12px 16px;
+}
+
+.semi-description-grid.semi-descriptions-double tr {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.semi-description-grid.semi-descriptions-double .semi-descriptions-item {
+  min-width: 0;
+  padding-right: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 链接保留下载与新窗口语义，使用 Semi 按钮的原生样式。 */
+.gallery-download,
+.gallery-source-link,
+.tweet-original {
+  flex: none;
+  text-decoration: none;
+}

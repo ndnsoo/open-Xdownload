@@ -1,0 +1,38 @@
+import { api, type AssetKind, type DeleteResult, type DownloadRecord, type Job, type TagRecord, type TweetData } from "./api";
+
+export interface ArchivedTweet extends TweetData {
+  jobIds: number[]; bodyStatus: string; mediaStatus: string; mediaError?: string;
+  downloads: DownloadRecord[]; archivedAt: string;
+  starred?: boolean;
+  tags?: TagRecord[];
+}
+export interface TweetAuthor { value: string; label: string }
+export interface TweetPage { items: ArchivedTweet[]; pagination: { page: number; pageSize: number; total: number; totalPages: number } }
+export interface TweetSync { userId: string; lastId: string; cursor: string; headId: string; status: string; error: string; count: number; updatedAt: string }
+export interface StorageTarget { id: string; name: string; type: "local" | "nas" | "s3"; version: number; root?: string; endpoint?: string; region?: string; bucket?: string; accessKey?: string; secretKey?: string; sessionToken?: string; accessKeyEnv?: string; secretKeyEnv?: string }
+export interface AssetRule { targetId: string; prefix: string; directoryTemplate: string; filenameTemplate: string; directoryTemplateSet?: boolean; separateFolder?: boolean }
+export interface StorageDocument { version: number; enabled: boolean; targets: StorageTarget[]; default: AssetRule; rules: Partial<Record<AssetKind, AssetRule>>; thumbnail?: { width: number; height: number; format: string; quality: number } }
+export const storageQueryKey = ["storage-document"];
+export const tweetsQueryKey = ["tweet-archive"];
+export const tweetAuthorsQueryKey = ["tweet-authors"];
+export const getStorage = async (signal?: AbortSignal) => {
+  const document = await api<StorageDocument>("/api/storage", { signal });
+  if (!document.default || !Array.isArray(document.targets) || !document.rules) throw new Error("Invalid storage configuration response");
+  return document;
+};
+export const saveStorage = (document: StorageDocument) => api<StorageDocument>("/api/storage", { method: "PUT", body: JSON.stringify(document) });
+export const getTweets = (query: URLSearchParams, signal?: AbortSignal) => api<TweetPage>(`/api/archive/tweets?${query}`, { signal });
+export const getTweetAuthors = (signal?: AbortSignal) => api<TweetAuthor[]>("/api/archive/authors", { signal });
+export const getTweetProgress = (signal?: AbortSignal) => api<{ items: TweetSync[] }>("/api/archive/progress", { signal });
+export const retryTweetMedia = (id: string) => api<Job>(`/api/archive/tweets/${encodeURIComponent(id)}/retry-media`, { method: "POST" });
+export const migrateStorage = () => api<Job>("/api/storage/migrate", { method: "POST" });
+export const getTweetThread = (tweetId: string, signal?: AbortSignal) =>
+  api<{ items: ArchivedTweet[] }>(`/api/archive/tweets/${encodeURIComponent(tweetId)}/thread`, { signal });
+export const setTweetStar = (tweetId: string, starred: boolean) =>
+  api<{ starred: boolean }>(`/api/archive/tweets/${encodeURIComponent(tweetId)}/star`, { method: "POST", body: JSON.stringify({ starred }) });
+export const setTweetTags = (tweetId: string, tagIds: number[]) =>
+  api<{ tags: TagRecord[] }>(`/api/archive/tweets/${encodeURIComponent(tweetId)}/tags`, { method: "PUT", body: JSON.stringify({ tagIds }) });
+export const deleteTweet = (tweetId: string, deleteFiles = false) =>
+  api<DeleteResult>(`/api/archive/tweets/${encodeURIComponent(tweetId)}${deleteFiles ? "?deleteFiles=1" : ""}`, { method: "DELETE" });
+export const batchDeleteTweets = (ids: string[], deleteFiles = false) =>
+  api<DeleteResult>("/api/archive/tweets/batch-delete", { method: "POST", body: JSON.stringify({ ids, deleteFiles }) });
